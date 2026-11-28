@@ -228,8 +228,9 @@ pub struct Remeshed {
     /// The input triangle each triangle lies on (for its group).
     pub origin: Vec<u32>,
     /// Features too small to mesh that were merged away
-    /// (`RemeshParams::small_feature`): corners merged into corners, and
-    /// feature vertices merged across a strip into another line.
+    /// (`RemeshParams::small_feature`): corners merged into corners, feature
+    /// vertices merged across a strip into another line, and feature lines
+    /// moved onto the apex of a cap on them (`flip_caps`).
     pub merged_small_features: usize,
 }
 
@@ -891,6 +892,7 @@ pub fn remesh(
         }
     }
     align_sharp_edges(&mut m);
+    flip_caps(&mut m, size, params.small_feature);
 
     finish(&m)
 }
@@ -1093,9 +1095,39 @@ struct Flip {
 /// coplanar, the new edge not already present, the ends keeping a valence
 /// over 3, and the new triangles facing the old ones' way.
 fn flippable(m: &Mesh, u: u32, v: u32) -> Option<Flip> {
+    let f = flip_of(m, u, v)?;
+    let Flip { t1, t2, a, b, .. } = f;
+    let (n1, n2) = (unit(m.tri_normal(t1)), unit(m.tri_normal(t2)));
+    if dot(n1, n2) < 0.94 {
+        return None;
+    }
+    let p = |w: u32| m.pos[w as usize];
+    let (na, nb) = (
+        unit(normal(p(a), p(u), p(b))),
+        unit(normal(p(b), p(v), p(a))),
+    );
+    if [na, nb]
+        .iter()
+        .any(|&n| dot(n, n1) < 0.5 || dot(n, n2) < 0.5)
+    {
+        return None;
+    }
+    Some(f)
+}
+
+/// The flip of edge `uv` if its topology allows one: not a feature, and
+/// `flip_topology`.
+fn flip_of(m: &Mesh, u: u32, v: u32) -> Option<Flip> {
     if m.feature.contains(&key(u, v)) {
         return None;
     }
+    flip_topology(m, u, v)
+}
+
+/// The flip of edge `uv`, feature or not, if its topology allows one: two
+/// triangles each way round it, the new edge not already present, and the
+/// ends keeping a valence over 3. Says nothing of the triangles' shapes.
+fn flip_topology(m: &Mesh, u: u32, v: u32) -> Option<Flip> {
     let tris = m.edge_tris(u, v);
     let &[t1, t2] = tris.as_slice() else {
         return None;
@@ -1123,22 +1155,91 @@ fn flippable(m: &Mesh, u: u32, v: u32) -> Option<Flip> {
     if m.neighbours(u).len() <= 3 || m.neighbours(v).len() <= 3 {
         return None;
     }
-    let (n1, n2) = (unit(m.tri_normal(t1)), unit(m.tri_normal(t2)));
-    if dot(n1, n2) < 0.94 {
-        return None;
-    }
-    let p = |w: u32| m.pos[w as usize];
-    let (na, nb) = (
-        unit(normal(p(a), p(u), p(b))),
-        unit(normal(p(b), p(v), p(a))),
-    );
-    if [na, nb]
-        .iter()
-        .any(|&n| dot(n, n1) < 0.5 || dot(n, n2) < 0.5)
-    {
-        return None;
-    }
     Some(Flip { u, v, t1, t2, a, b })
+}
+
+/// Flip away caps: triangles with an angle over `CAP_DEGREES`, their apex
+/// so close to the long edge that they are nearly a segment. Where a
+/// feature line zigzags (the wrap's rounded edges, far narrower than the
+/// size, are faceted by triangles longer than they are wide, so the
+/// feature angle picks a facet rim on one side, then the other), its
+/// vertices can line up with a third one off it, and the triangle between
+/// them is a cap. It has no short edge to collapse, and the Delaunay flips
+/// refuse it: its normal is noise, so it never looks coplanar with its
+/// neighbour. The volume kernel then splits its long edge over and over,
+/// and the tets on it are slivers improvement cannot reach (it never moves
+/// the boundary). The long edge flips when the apex is within `small` of
+/// the size of it (the surface moves by no more), the two new triangles
+/// face the neighbour's way and have a larger smallest angle than the two
+/// old ones, and the flip makes nothing cross. Then the triangles of the
+/// quad are the neighbour split at the apex. A long edge on a feature line
+/// is the zigzag's chord: the line then runs through the apex instead (the
+/// cap's two short edges become features), which is the long edge split
+/// at the apex's foot and that vertex merged into the apex, so it counts
+/// as a merged small feature. Repeated until no cap flips, at most
+/// `CAP_PASSES` times. The last pass of remeshing: no smoothing or
+/// collapse follows to undo it.
+fn flip_caps(m: &mut Mesh, size: &dyn Fn(Point3) -> f64, small: f64) {
+    const CAP_DEGREES: f64 = 170.0;
+    const CAP_PASSES: usize = 4;
+    let cos_cap = libm::cos(CAP_DEGREES.to_radians());
+    for _ in 0..CAP_PASSES {
+        let mut flipped = false;
+        for t in 0..m.tris.len() as u32 {
+            if !m.alive[t as usize] {
+                continue;
+            }
+            let tri = m.tris[t as usize];
+            let p = tri.map(|w| m.pos[w as usize]);
+            // The apex: the corner whose angle is over the cap angle.
+            let Some(k) = (0..3).find(|&k| {
+                let (d0, d1) = (
+                    unit(sub(p[(k + 1) % 3], p[k])),
+                    unit(sub(p[(k + 2) % 3], p[k])),
+                );
+                dot(d0, d1) < cos_cap
+            }) else {
+                continue;
+            };
+            let (apex, u, v) = (tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]);
+            let (pu, pv) = (m.pos[u as usize], m.pos[v as usize]);
+            let foot = closest_point_on_segment(m.pos[apex as usize], pu, pv);
+            let height = norm(sub(m.pos[apex as usize], foot));
+            if height.is_nan() || height > small * size(foot) {
+                continue;
+            }
+            let Some(f) = flip_topology(m, u, v) else {
+                continue;
+            };
+            // The neighbour across the long edge, and its far vertex.
+            let (other, far) = if f.t1 == t { (f.t2, f.b) } else { (f.t1, f.a) };
+            let n = unit(m.tri_normal(other));
+            let pos = |w: u32| m.pos[w as usize];
+            let (na, nb) = (
+                unit(normal(pos(f.a), pos(f.u), pos(f.b))),
+                unit(normal(pos(f.b), pos(f.v), pos(f.a))),
+            );
+            if far == apex || dot(na, n) < 0.5 || dot(nb, n) < 0.5 {
+                continue;
+            }
+            let old = smallest_angle(m, m.tris[f.t1 as usize])
+                .min(smallest_angle(m, m.tris[f.t2 as usize]));
+            let new = smallest_angle(m, [f.a, f.u, f.b]).min(smallest_angle(m, [f.b, f.v, f.a]));
+            if new <= old || flip_crosses(m, &f) {
+                continue;
+            }
+            flip(m, &f);
+            if m.feature.remove(&key(u, v)) {
+                m.feature.insert(key(u, apex));
+                m.feature.insert(key(apex, v));
+                m.merged += 1;
+            }
+            flipped = true;
+        }
+        if !flipped {
+            break;
+        }
+    }
 }
 
 fn flip(m: &mut Mesh, f: &Flip) {
@@ -1783,6 +1884,77 @@ mod tests {
         assert!(m.vt[x as usize].is_empty());
         assert_eq!(m.alive.iter().filter(|&&a| a).count(), 30);
         assert_eq!(m.merged, 0);
+    }
+
+    /// A flat fan with a cap: A = (0, 0), B = (2, 0) and M 0.001 above the
+    /// middle of AB, so the triangle A B M is nearly the segment AB; C above
+    /// it, D below, E and F beyond A and B. Vertices A, B, M, C, D, E, F are
+    /// 0 to 6.
+    fn cap_fan() -> Mesh {
+        let pos = vec![
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [1.0, 0.001, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+        ];
+        let tris = vec![
+            [0, 1, 2],
+            [0, 2, 3],
+            [2, 1, 3],
+            [1, 0, 4],
+            [5, 0, 3],
+            [5, 4, 0],
+            [1, 6, 3],
+            [4, 6, 1],
+        ];
+        mesh_of(pos, tris, 0.0)
+    }
+
+    fn largest_angle(m: &Mesh) -> f64 {
+        (0..m.tris.len())
+            .filter(|&t| m.alive[t])
+            .flat_map(|t| {
+                let p = m.tris[t].map(|w| m.pos[w as usize]);
+                (0..3).map(move |k| {
+                    let (d0, d1) = (
+                        unit(sub(p[(k + 1) % 3], p[k])),
+                        unit(sub(p[(k + 2) % 3], p[k])),
+                    );
+                    libm::acos(dot(d0, d1).clamp(-1.0, 1.0)).to_degrees()
+                })
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// The cap's long edge flips to M D, splitting the triangle below at M;
+    /// not when M is further from AB than `small` of the size.
+    #[test]
+    fn a_cap_flips_away() {
+        let mut m = cap_fan();
+        assert!(largest_angle(&m) > 179.0);
+        flip_caps(&mut m, &|_| 1.0, 0.0005);
+        assert!(largest_angle(&m) > 179.0);
+        flip_caps(&mut m, &|_| 1.0, 0.1);
+        assert!(largest_angle(&m) < 170.0);
+        assert!(m.neighbours(2).contains(&4));
+        assert!(!m.neighbours(0).contains(&1));
+        assert_eq!(m.merged, 0);
+    }
+
+    /// A cap on a feature line: the line then runs through the apex, and
+    /// that counts as a merged small feature.
+    #[test]
+    fn a_cap_on_a_feature_line_moves_the_line_to_its_apex() {
+        let mut m = cap_fan();
+        m.feature.insert(key(0, 1));
+        flip_caps(&mut m, &|_| 1.0, 0.1);
+        assert!(largest_angle(&m) < 170.0);
+        assert!(!m.feature.contains(&key(0, 1)));
+        assert!(m.feature.contains(&key(0, 2)) && m.feature.contains(&key(2, 1)));
+        assert_eq!(m.merged, 1);
     }
 
     /// A prism on a triangle with a corner of `degrees` at the z axis: walls
