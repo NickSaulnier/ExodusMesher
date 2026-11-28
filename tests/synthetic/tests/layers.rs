@@ -88,8 +88,11 @@ fn only_named_faces_get_layers() {
     let (model, parts) = repaired(&scene(), &config);
     let by_name = |n: &str| parts.iter().find(|r| r.name == n).unwrap();
     // `a` is named by no control: no layers.
-    assert_eq!(part_layers(&model, by_name("a"), &config), None);
-    let b = part_layers(&model, by_name("b"), &config).unwrap();
+    assert_eq!(
+        part_layers(&model, by_name("a"), &config, &mut RecordLog::new()),
+        None
+    );
+    let b = part_layers(&model, by_name("b"), &config, &mut RecordLog::new()).unwrap();
     assert_eq!(b.faces, 12);
     assert_eq!(b.vertices, 8);
     assert_eq!(b.controls.len(), 2);
@@ -122,7 +125,7 @@ fn only_named_faces_get_layers() {
         layers: vec![control(Some("b"), Some("lid"), 3, 0.01)],
         ..JobConfig::default()
     };
-    let lid = part_layers(&model, by_name("b"), &config).unwrap();
+    let lid = part_layers(&model, by_name("b"), &config, &mut RecordLog::new()).unwrap();
     assert_eq!((lid.faces, lid.vertices, lid.border_columns), (2, 4, 4));
     assert_eq!((lid.curved_border_columns, lid.corner_columns), (0, 0));
     assert!(lid.worst_lean_degrees < 1e-6, "{}", lid.worst_lean_degrees);
@@ -132,9 +135,14 @@ fn only_named_faces_get_layers() {
         layers: vec![control(None, Some("side"), 2, 0.01)],
         ..JobConfig::default()
     };
-    assert_eq!(part_layers(&model, by_name("a"), &config), None);
     assert_eq!(
-        part_layers(&model, by_name("b"), &config).unwrap().faces,
+        part_layers(&model, by_name("a"), &config, &mut RecordLog::new()),
+        None
+    );
+    assert_eq!(
+        part_layers(&model, by_name("b"), &config, &mut RecordLog::new())
+            .unwrap()
+            .faces,
         10
     );
 }
@@ -152,7 +160,7 @@ fn a_y_plus_target_sets_the_first_height() {
         ..JobConfig::default()
     };
     let (model, parts) = repaired(&scene(), &config);
-    let a = part_layers(&model, &parts[0], &config).unwrap();
+    let a = part_layers(&model, &parts[0], &config, &mut RecordLog::new()).unwrap();
     let p = &a.controls[0];
     let (h, cf) = first_height_for_y_plus(1.0, 1e6, 1.0).unwrap();
     assert_eq!(
@@ -203,12 +211,15 @@ fn controls_that_take_no_effect_are_recorded() {
         ]
     );
     // The usable controls still apply.
-    let b = part_layers(&model, &parts[1], &config).unwrap();
+    let b = part_layers(&model, &parts[1], &config, &mut RecordLog::new()).unwrap();
     assert_eq!(
         (b.faces, b.controls.len(), b.controls[0].control),
         (12, 1, 6)
     );
-    assert_eq!(part_layers(&model, &parts[0], &config), None);
+    assert_eq!(
+        part_layers(&model, &parts[0], &config, &mut RecordLog::new()),
+        None
+    );
 
     // The pipeline records them too, and meshes as before.
     let mut log = RecordLog::new();
@@ -224,5 +235,60 @@ fn controls_that_take_no_effect_are_recorded() {
             .filter(|r| r.code == DefectCode::BlControlIgnored)
             .count(),
         5
+    );
+}
+
+#[test]
+fn layers_that_do_not_fit_are_reduced_and_recorded() {
+    // A slab 0.1 thick, its floor (z = 0, the first two triangles) the group
+    // `floor`: 5 layers of 0.01 growing by 1.5 ask for 0.13 there, and the
+    // ceiling (no layers) is 0.1 above, so the floor's columns get 0.08.
+    let slab = Solid::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 0.1]);
+    let groups = (0..slab.tris.len())
+        .map(|t| if t < 2 { "floor" } else { "other" }.to_owned())
+        .collect();
+    let scene = Scene::default().with_groups(Some("slab"), slab, groups);
+    let mut c = control(Some("slab"), Some("floor"), 5, 0.01);
+    c.growth = 1.5;
+    let config = JobConfig {
+        layers: vec![c],
+        ..JobConfig::default()
+    };
+    let (model, parts) = repaired(&scene, &config);
+    let mut log = RecordLog::new();
+    let s = part_layers(&model, &parts[0], &config, &mut log).unwrap();
+    let asked = total_height(0.01, 1.5, 5);
+    assert!((asked - 0.131_875).abs() < 1e-12);
+    assert_eq!((s.faces, s.vertices, s.reduced_columns), (2, 4, 4));
+    assert!(
+        (s.smallest_height_ratio - 0.08 / asked).abs() < 1e-9,
+        "{}",
+        s.smallest_height_ratio
+    );
+    let records: Vec<&Record> = log
+        .records()
+        .iter()
+        .filter(|r| r.code == DefectCode::BlLayersReduced)
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let r = records[0];
+    assert_eq!(r.measured["cause"], "gap");
+    assert_eq!(r.measured["columns"], 4);
+    assert!((r.measured["given_height"].as_f64().unwrap() - 0.08).abs() < 1e-9);
+    assert_eq!(r.part.as_deref(), Some("slab"));
+    assert!(r.location.point.is_some());
+
+    // Asked for less than fits: nothing reduced, no record.
+    let config = JobConfig {
+        layers: vec![control(Some("slab"), Some("floor"), 3, 0.01)],
+        ..JobConfig::default()
+    };
+    let mut log = RecordLog::new();
+    let s = part_layers(&model, &parts[0], &config, &mut log).unwrap();
+    assert_eq!((s.reduced_columns, s.smallest_height_ratio), (0, 1.0));
+    assert!(
+        log.records()
+            .iter()
+            .all(|r| r.code != DefectCode::BlLayersReduced)
     );
 }

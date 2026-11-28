@@ -106,6 +106,7 @@ defect_codes! {
     FeatOverrideIgnored = "FEAT_OVERRIDE_IGNORED", Warning, "A feature or smooth edge override took no effect";
     SizeControlIgnored = "SIZE_CONTROL_IGNORED", Warning, "A size control took no effect";
     BlControlIgnored = "BL_CONTROL_IGNORED", Warning, "A boundary-layer control took no effect";
+    BlLayersReduced = "BL_LAYERS_REDUCED", Warning, "Boundary layers are thinner than asked where they do not fit";
     MeshRecoveryFailed = "MESH_RECOVERY_FAILED", Error, "Constrained Delaunay could not recover a facet";
     MeshBudgetExceeded = "MESH_BUDGET_EXCEEDED", Error, "Steiner-point or element budget hit";
     GeoCapacityExceeded = "GEO_CAPACITY_EXCEEDED", Fatal, "Part too large for 32-bit vertex and face indices";
@@ -982,6 +983,13 @@ pub struct LayersSummary {
     /// The largest angle between a column and the inward normal of a face
     /// it grows from, degrees.
     pub worst_lean_degrees: f64,
+    /// Columns given less height than their control asks (in a narrow gap,
+    /// a converging region, at a corner, or beside one of those); each
+    /// cause is a `BL_LAYERS_REDUCED` record.
+    pub reduced_columns: u64,
+    /// The smallest share of its asked height a column is given (1 when
+    /// none is reduced; 0 at a corner).
+    pub smallest_height_ratio: f64,
     /// Each control that covers some of the part's faces, in the order
     /// listed.
     pub controls: Vec<LayerPatch>,

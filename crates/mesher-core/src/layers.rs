@@ -15,10 +15,18 @@
 //!
 //! Stage 2: each part's summary counts its columns by how their marching
 //! directions were found (`mesher_tet::layers::marching_directions`).
+//!
+//! Stage 3: each column's total height is its control's (the last listed
+//! among its faces' controls), reduced where it does not fit
+//! (`mesher_tet::layers::column_heights`: narrow gaps, converging columns,
+//! corners, and spread to the neighbours); each cause of reduction in a part
+//! is a `BL_LAYERS_REDUCED` warning at its worst column.
 
 use std::collections::BTreeSet;
 
-use mesher_tet::layers::{ColumnKind, DirectionParams, marching_directions};
+use mesher_tet::layers::{
+    ColumnKind, DirectionParams, HeightParams, Reduction, column_heights, marching_directions,
+};
 
 use crate::features::face_groups;
 use crate::model::SurfaceModel;
@@ -165,13 +173,14 @@ pub fn face_controls(
     out
 }
 
-/// The layers `r`'s controls ask for; `None` when no control covers any of
-/// its faces.
-#[must_use]
+/// The layers `r`'s controls ask for, and what fits; `None` when no control
+/// covers any of its faces. Each cause of reduction is a `BL_LAYERS_REDUCED`
+/// record in `log`.
 pub fn part_layers(
     model: &SurfaceModel,
     r: &RepairedPart,
     config: &JobConfig,
+    log: &mut RecordLog,
 ) -> Option<LayersSummary> {
     let controls = face_controls(model, r, config);
     let mut faces_of = vec![0u64; config.layers.len()];
@@ -188,6 +197,35 @@ pub fn part_layers(
     }
     let wall: Vec<bool> = controls.iter().map(Option::is_some).collect();
     let columns = marching_directions(&r.points, &r.faces, &wall, &DirectionParams::default());
+    // Each column's control: the last listed among its faces'.
+    let mut column_control: Vec<Option<usize>> = vec![None; columns.vertices.len()];
+    for (f, c) in r.faces.iter().zip(&controls) {
+        let Some(c) = *c else { continue };
+        for &v in f {
+            if let Ok(i) = columns.vertices.binary_search(&v) {
+                column_control[i] = Some(column_control[i].map_or(c, |d| d.max(c)));
+            }
+        }
+    }
+    let asked: Vec<f64> = column_control
+        .iter()
+        .map(|c| {
+            c.and_then(|c| {
+                let control = &config.layers[c];
+                first_height(control).map(|(h, _)| total_height(h, control.growth, control.layers))
+            })
+            .unwrap_or(0.0)
+        })
+        .collect();
+    let heights = column_heights(
+        &r.points,
+        &r.faces,
+        &wall,
+        &columns,
+        &asked,
+        &HeightParams::default(),
+    );
+    record_reductions(r, &columns.vertices, &heights, log);
     let patches = config
         .layers
         .iter()
@@ -217,8 +255,73 @@ pub fn part_layers(
         curved_border_columns: columns.count(ColumnKind::BorderCurved) as u64,
         corner_columns: columns.count(ColumnKind::Corner) as u64,
         worst_lean_degrees: columns.worst_lean_degrees(),
+        reduced_columns: heights.reduced() as u64,
+        smallest_height_ratio: heights.smallest_ratio(),
         controls: patches,
     })
+}
+
+/// One `BL_LAYERS_REDUCED` warning per cause of reduction in the part, at
+/// its worst column (the smallest share of its asked height), with how many
+/// columns it reduced.
+fn record_reductions(
+    r: &RepairedPart,
+    vertices: &[u32],
+    heights: &mesher_tet::layers::Heights,
+    log: &mut RecordLog,
+) {
+    for why in [
+        Reduction::Corner,
+        Reduction::FacingLayers,
+        Reduction::Gap,
+        Reduction::Converging,
+        Reduction::Neighbour,
+    ] {
+        let mut count = 0u64;
+        let mut worst: Option<(f64, usize)> = None;
+        for (i, &red) in heights.reductions.iter().enumerate() {
+            if red != why {
+                continue;
+            }
+            count += 1;
+            let ratio = if heights.asked[i] > 0.0 {
+                heights.given[i] / heights.asked[i]
+            } else {
+                1.0
+            };
+            if worst.is_none_or(|(w, _)| ratio < w) {
+                worst = Some((ratio, i));
+            }
+        }
+        let Some((ratio, i)) = worst else { continue };
+        let hint = match why {
+            Reduction::Corner => {
+                "no direction sees every face with layers around these columns (sharp edges or corners): they get no layers, and their neighbours less"
+            }
+            Reduction::FacingLayers => {
+                "the surface facing these columns has layers too: each side takes at most 0.4 of the gap"
+            }
+            Reduction::Gap => {
+                "the surface facing these columns is near: they take at most 0.8 of the distance"
+            }
+            Reduction::Converging => {
+                "these columns converge (a concave region): they stop before the layers' faces shrink to half"
+            }
+            _ => "these columns are lowered so that heights change gradually beside reduced ones",
+        };
+        let mut rec = Record::new(DefectCode::BlLayersReduced, Stage::VolumeMesh)
+            .part(&r.name)
+            .measured("cause", why.as_str())
+            .measured("columns", count)
+            .measured("asked_height", heights.asked[i])
+            .measured("given_height", heights.given[i])
+            .measured("height_ratio", ratio)
+            .hint(hint);
+        if let Some(&v) = vertices.get(i) {
+            rec = rec.point(r.points[v as usize]);
+        }
+        log.push(rec);
+    }
 }
 
 /// Record the controls that took no effect.

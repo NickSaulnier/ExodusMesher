@@ -209,6 +209,8 @@ class DefectCode(str, Enum):
     SIZE_CONTROL_IGNORED = "SIZE_CONTROL_IGNORED"
     #: A boundary-layer control took no effect
     BL_CONTROL_IGNORED = "BL_CONTROL_IGNORED"
+    #: Boundary layers are thinner than asked where they do not fit
+    BL_LAYERS_REDUCED = "BL_LAYERS_REDUCED"
     #: Constrained Delaunay could not recover a facet
     MESH_RECOVERY_FAILED = "MESH_RECOVERY_FAILED"
     #: Steiner-point or element budget hit
@@ -691,6 +693,17 @@ class LayersSummary:
     faces: int
     """Faces with layers, of the part's faces."""
 
+    reduced_columns: int
+    """Columns given less height than their control asks (in a narrow gap,
+    a converging region, at a corner, or beside one of those); each
+    cause is a `BL_LAYERS_REDUCED` record.
+    """
+
+    smallest_height_ratio: float
+    """The smallest share of its asked height a column is given (1 when
+    none is reduced; 0 at a corner).
+    """
+
     vertices: int
     """Their vertices (the columns layers grow along)."""
 
@@ -707,6 +720,8 @@ class LayersSummary:
             corner_columns=v["corner_columns"],
             curved_border_columns=v["curved_border_columns"],
             faces=v["faces"],
+            reduced_columns=v["reduced_columns"],
+            smallest_height_ratio=float(v["smallest_height_ratio"]),
             vertices=v["vertices"],
             worst_lean_degrees=float(v["worst_lean_degrees"]),
         )

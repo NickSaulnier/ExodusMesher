@@ -318,6 +318,11 @@
           "const": "BL_CONTROL_IGNORED"
         },
         {
+          "description": "Boundary layers are thinner than asked where they do not fit",
+          "type": "string",
+          "const": "BL_LAYERS_REDUCED"
+        },
+        {
           "description": "Constrained Delaunay could not recover a facet",
           "type": "string",
           "const": "MESH_RECOVERY_FAILED"
@@ -1001,6 +1006,17 @@
           "format": "uint64",
           "minimum": 0
         },
+        "reduced_columns": {
+          "description": "Columns given less height than their control asks (in a narrow gap,\na converging region, at a corner, or beside one of those); each\ncause is a `BL_LAYERS_REDUCED` record.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "smallest_height_ratio": {
+          "description": "The smallest share of its asked height a column is given (1 when\nnone is reduced; 0 at a corner).",
+          "type": "number",
+          "format": "double"
+        },
         "vertices": {
           "description": "Their vertices (the columns layers grow along).",
           "type": "integer",
@@ -1020,6 +1036,8 @@
         "curved_border_columns",
         "corner_columns",
         "worst_lean_degrees",
+        "reduced_columns",
+        "smallest_height_ratio",
         "controls"
       ]
     },

@@ -28,10 +28,13 @@
 //! Garimella and Shephard; the most visible normal of Aubry and Löhner);
 //! no mesher's code read. Deterministic.
 
-use mesher_geom::Point3;
-use mesher_geom::Sign;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+use mesher_geom::bvh::{Bvh, Ray};
 use mesher_geom::predicates::orient3d;
 use mesher_geom::vec3::{add, cross, dot, norm, scale, sub};
+use mesher_geom::{Aabb, Point3, Sign, TriangleSoup};
 
 /// How a column's direction was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -468,6 +471,276 @@ fn border_constraint(
         [(_, n)] => Some((Constraint::Plane(*n), false)),
         [(_, a), (_, b)] => unit(cross(*a, *b)).map(|l| (Constraint::Line(l), false)),
         _ => unit(average).map(|n| (Constraint::Plane(n), true)),
+    }
+}
+
+/// Why a column is shorter than asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reduction {
+    /// As tall as asked.
+    None,
+    /// The surface facing it along its direction, without layers, is near:
+    /// it takes at most `free_fraction` of the distance.
+    Gap,
+    /// The surface facing it has layers too: it takes at most
+    /// `gap_fraction` of the distance, leaving room for those and the core.
+    FacingLayers,
+    /// Its columns converge (a concave region): an edge to a neighbouring
+    /// column would shrink below `min_edge_ratio` of its length.
+    Converging,
+    /// No direction sees its wall faces (a [`ColumnKind::Corner`]): no
+    /// layers.
+    Corner,
+    /// A neighbouring column's reduction, spread so that heights change by
+    /// at most `slope` times the distance between columns.
+    Neighbour,
+}
+
+impl Reduction {
+    /// The name in records.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reduction::None => "none",
+            Reduction::Gap => "gap",
+            Reduction::FacingLayers => "facing_layers",
+            Reduction::Converging => "converging",
+            Reduction::Corner => "corner",
+            Reduction::Neighbour => "neighbour",
+        }
+    }
+}
+
+/// The parameters of [`column_heights`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeightParams {
+    /// The share of the distance to a facing surface with layers a column
+    /// may take (below a half, so both sides and the core fit).
+    pub gap_fraction: f64,
+    /// The share of the distance to a facing surface without layers.
+    pub free_fraction: f64,
+    /// The shortest an edge between two columns may become, at the top of
+    /// the layers, as a share of its length at the wall.
+    pub min_edge_ratio: f64,
+    /// The largest difference between neighbouring columns' heights, per
+    /// unit of distance between them.
+    pub slope: f64,
+}
+
+impl Default for HeightParams {
+    fn default() -> HeightParams {
+        HeightParams {
+            gap_fraction: 0.4,
+            free_fraction: 0.8,
+            min_edge_ratio: 0.5,
+            slope: 0.5,
+        }
+    }
+}
+
+/// Each column's total layer height: asked and given, and why given is
+/// less.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Heights {
+    pub asked: Vec<f64>,
+    pub given: Vec<f64>,
+    pub reductions: Vec<Reduction>,
+}
+
+impl Heights {
+    /// The columns given less than asked.
+    #[must_use]
+    pub fn reduced(&self) -> usize {
+        self.reductions
+            .iter()
+            .filter(|&&r| r != Reduction::None)
+            .count()
+    }
+
+    /// The smallest share of its asked height any column is given (1 with
+    /// none reduced).
+    #[must_use]
+    pub fn smallest_ratio(&self) -> f64 {
+        self.asked
+            .iter()
+            .zip(&self.given)
+            .filter(|&(&a, _)| a > 0.0)
+            .map(|(&a, &g)| g / a)
+            .fold(1.0, f64::min)
+    }
+}
+
+/// The height along `d` from `p` to the first face of `bvh` met from
+/// inside (its outward normal along `d`), and that face; faces met from
+/// outside are passed (a few at most).
+fn facing(
+    bvh: &Bvh<'_>,
+    outward: &[Option<Point3>],
+    p: Point3,
+    d: Point3,
+    step: f64,
+) -> Option<(f64, u32)> {
+    let mut travelled = step;
+    let mut origin = add(p, scale(d, step));
+    for _ in 0..8 {
+        let hit = bvh.ray_cast(&Ray { origin, dir: d })?;
+        if outward
+            .get(hit.triangle as usize)
+            .copied()
+            .flatten()
+            .is_some_and(|n| dot(n, d) > 0.0)
+        {
+            return Some((travelled + hit.t, hit.triangle));
+        }
+        travelled += hit.t + step;
+        origin = add(origin, scale(d, hit.t + step));
+    }
+    None
+}
+
+/// The largest height at which the edge `e` between two columns whose
+/// directions differ by `delta` (the second's less the first's) is still at
+/// least `q` times as long, both grown by the same height; infinite when it
+/// never gets that short.
+fn converging_limit(e: Point3, delta: Point3, q: f64) -> f64 {
+    // |e + h delta|^2 = q^2 |e|^2: a h^2 + 2 b h + c = 0.
+    let a = dot(delta, delta);
+    let b = dot(e, delta);
+    let c = (1.0 - q * q) * dot(e, e);
+    if a <= 0.0 || b >= 0.0 {
+        return f64::INFINITY;
+    }
+    let disc = b * b - a * c;
+    if disc < 0.0 {
+        return f64::INFINITY;
+    }
+    let h = (-b - disc.sqrt()) / a;
+    if h > 0.0 { h } else { f64::INFINITY }
+}
+
+/// Lower column `i`'s height to `h`, for `why`, if that is lower.
+fn lower(i: usize, h: f64, why: Reduction, given: &mut [f64], reductions: &mut [Reduction]) {
+    if h < given[i] {
+        given[i] = h.max(0.0);
+        reductions[i] = why;
+    }
+}
+
+/// Each column's total layer height: `asked` (per column, in the order of
+/// `columns.vertices`), reduced where it does not fit. A corner gets none;
+/// a column facing the surface along its direction (a ray on the surface,
+/// the first face met from inside) takes at most `gap_fraction` of the
+/// distance when that face has layers, `free_fraction` when not; columns
+/// that converge stop before an edge between them shrinks below
+/// `min_edge_ratio`; and the reductions spread to the neighbours, so that
+/// heights change by at most `slope` times the distance between columns
+/// (shortest first, deterministic).
+#[must_use]
+pub fn column_heights(
+    points: &[Point3],
+    triangles: &[[u32; 3]],
+    wall: &[bool],
+    columns: &Columns,
+    asked: &[f64],
+    params: &HeightParams,
+) -> Heights {
+    let n = columns.vertices.len();
+    let asked: Vec<f64> = (0..n)
+        .map(|i| asked.get(i).copied().unwrap_or(0.0).max(0.0))
+        .collect();
+    let mut given = asked.clone();
+    let mut reductions = vec![Reduction::None; n];
+    for (i, &kind) in columns.kinds.iter().enumerate().take(n) {
+        if kind == ColumnKind::Corner {
+            lower(i, 0.0, Reduction::Corner, &mut given, &mut reductions);
+        }
+    }
+
+    // The facing surface.
+    let is_wall = |t: usize| wall.get(t).copied().unwrap_or(false);
+    if let Ok(soup) = TriangleSoup::new(points, triangles) {
+        let outward: Vec<Option<Point3>> = triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|v| points[v as usize]);
+                unit(cross(sub(b, a), sub(c, a)))
+            })
+            .collect();
+        let bvh = Bvh::new(soup);
+        let step = 1e-9 * Aabb::of_points(points).diagonal();
+        for i in 0..n {
+            if given[i] <= 0.0 {
+                continue;
+            }
+            let p = points[columns.vertices[i] as usize];
+            if let Some((t, face)) = facing(&bvh, &outward, p, columns.directions[i], step) {
+                let (share, why) = if is_wall(face as usize) {
+                    (params.gap_fraction, Reduction::FacingLayers)
+                } else {
+                    (params.free_fraction, Reduction::Gap)
+                };
+                lower(i, share * t, why, &mut given, &mut reductions);
+            }
+        }
+    }
+
+    // Wall edges between columns: converging limits, and the neighbours for
+    // spreading.
+    let index_of = |v: u32| columns.vertices.binary_search(&v).ok();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    for (t, tri) in triangles.iter().enumerate() {
+        if !is_wall(t) {
+            continue;
+        }
+        for k in 0..3 {
+            if let (Some(a), Some(b)) = (index_of(tri[k]), index_of(tri[(k + 1) % 3])) {
+                edges.push((a.min(b), a.max(b)));
+            }
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let point = |i: usize| points[columns.vertices[i] as usize];
+    for &(a, b) in &edges {
+        if columns.kinds[a] == ColumnKind::Corner || columns.kinds[b] == ColumnKind::Corner {
+            continue;
+        }
+        let e = sub(point(b), point(a));
+        let delta = sub(columns.directions[b], columns.directions[a]);
+        let h = converging_limit(e, delta, params.min_edge_ratio);
+        lower(a, h, Reduction::Converging, &mut given, &mut reductions);
+        lower(b, h, Reduction::Converging, &mut given, &mut reductions);
+    }
+
+    // Spread, shortest first: no column more than `slope` times the
+    // distance above a neighbour.
+    let mut adjacent: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for &(a, b) in &edges {
+        let l = norm(sub(point(b), point(a)));
+        adjacent[a].push((b, l));
+        adjacent[b].push((a, l));
+    }
+    // Non-negative heights order as their bits do.
+    let key = |h: f64| h.to_bits();
+    let mut heap: BinaryHeap<Reverse<(u64, usize)>> =
+        (0..n).map(|i| Reverse((key(given[i]), i))).collect();
+    while let Some(Reverse((k, i))) = heap.pop() {
+        if k != key(given[i]) {
+            continue;
+        }
+        for &(j, l) in &adjacent[i] {
+            let h = given[i] + params.slope * l;
+            if h < given[j] {
+                given[j] = h;
+                reductions[j] = Reduction::Neighbour;
+                heap.push(Reverse((key(h), j)));
+            }
+        }
+    }
+    Heights {
+        asked,
+        given,
+        reductions,
     }
 }
 
