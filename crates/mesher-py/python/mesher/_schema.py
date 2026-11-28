@@ -257,6 +257,14 @@ class DualSummary:
     the dual is written in place of the tets.
     """
 
+    boundary_max_skewness: float
+    """The largest skewness of a boundary face as `checkMesh` reports it:
+    the face centre's offset from the foot of the normal through the
+    cell's centre, over the larger of the face's reach in that direction
+    and two fifths of the centre's height above the face (as if the
+    cell's mirror image lay beyond it). `checkMesh` fails a mesh over 4.
+    """
+
     cells: int
 
     faces: int
@@ -293,7 +301,7 @@ class DualSummary:
 
     wall_max_non_orthogonality_degrees: float
     """Over the faces of wall-adjacent cells (boundary faces by the line
-    from the cell's centre to the face's).
+    from the cell's centre to the face's; skewness on interior faces).
     """
 
     wall_max_skewness: float
@@ -307,6 +315,7 @@ class DualSummary:
     def _parse(cls, v: Mapping[str, Any]) -> DualSummary:
         return cls(
             accepted=v["accepted"],
+            boundary_max_skewness=float(v["boundary_max_skewness"]),
             cells=v["cells"],
             faces=v["faces"],
             invalid_cells=v["invalid_cells"],

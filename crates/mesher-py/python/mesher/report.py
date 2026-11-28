@@ -122,14 +122,20 @@ class Report(_schema.Report):
         """The run's mesh, read from the ``mesh.meshb`` beside ``report.json``
         (see ``read_mesh``). The run must have written it: ``"meshb"`` among
         its formats (``mesher.run(..., formats=["exodus", "meshb"])``, or the
-        project's ``formats``). Raises ``ValueError`` when it did not, or the
-        report was not read from a run, and ``FileNotFoundError`` when no
-        mesh was written (no part meshed)."""
+        project's ``formats``), with tets: a run with ``cells="dual"`` writes
+        no ``.meshb`` (libMeshb holds no polyhedra). Raises ``ValueError``
+        when it did not, or the report was not read from a run, and
+        ``FileNotFoundError`` when no mesh was written (no part meshed)."""
         if self.path is None:
             raise ValueError("this report was not read from a run's report.json")
         if OutputFormat.MESHB not in self.config.formats:
             raise ValueError(
                 "the run wrote no .meshb: run it with \"meshb\" among its formats"
+            )
+        if self.config.cells is CellChoice.DUAL:
+            raise ValueError(
+                "the run wrote no .meshb: a run with cells=\"dual\" writes polyhedra, "
+                "which .meshb cannot hold"
             )
         return read_mesh(self.path.parent, numpy=numpy)
 

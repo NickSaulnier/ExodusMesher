@@ -417,6 +417,11 @@
           "description": "Whether every cell is valid (closed, every face pyramid positive), so\nthe dual is written in place of the tets.",
           "type": "boolean"
         },
+        "boundary_max_skewness": {
+          "description": "The largest skewness of a boundary face as `checkMesh` reports it:\nthe face centre's offset from the foot of the normal through the\ncell's centre, over the larger of the face's reach in that direction\nand two fifths of the centre's height above the face (as if the\ncell's mirror image lay beyond it). `checkMesh` fails a mesh over 4.",
+          "type": "number",
+          "format": "double"
+        },
         "cells": {
           "type": "integer",
           "format": "uint64",
@@ -485,7 +490,7 @@
           "format": "double"
         },
         "wall_max_non_orthogonality_degrees": {
-          "description": "Over the faces of wall-adjacent cells (boundary faces by the line\nfrom the cell's centre to the face's).",
+          "description": "Over the faces of wall-adjacent cells (boundary faces by the line\nfrom the cell's centre to the face's; skewness on interior faces).",
           "type": "number",
           "format": "double"
         },
@@ -518,6 +523,7 @@
         "max_size_ratio",
         "wall_max_non_orthogonality_degrees",
         "wall_max_skewness",
+        "boundary_max_skewness",
         "max_flatness_degrees"
       ]
     },

@@ -110,7 +110,7 @@ A part's `mesh` (`MeshSummary`) holds its tet and node counts, the kernel that m
 
 ## Reading meshes
 
-`report.mesh()`, or `mesher.read_mesh(path)` for an output directory or a `.meshb` file, reads the mesh back from the run's `mesh.meshb` (with `mesh_refs.txt`, which names its references). A run writes it only with `"meshb"` among its formats; `report.mesh()` raises `ValueError` for a run that did not, and `FileNotFoundError` when no part meshed.
+`report.mesh()`, or `mesher.read_mesh(path)` for an output directory or a `.meshb` file, reads the mesh back from the run's `mesh.meshb` (with `mesh_refs.txt`, which names its references). A run writes it only with `"meshb"` among its formats, and only with tets (libMeshb holds no polyhedra, so a run with `cells="dual"` writes none); `report.mesh()` raises `ValueError` for a run that did not, and `FileNotFoundError` when no part meshed.
 
 | `Mesh` field | |
 | --- | --- |
@@ -154,7 +154,7 @@ print(report.exit_code)
 
 ## Types
 
-`mesher` exports every report type: `Report`, `PartSummary`, `MeshSummary`, `RepairSummary`, `FeatureSummary`, `Record`, `Location`, `Remedy`, `Attempt`, `Summary`, `CodeCount`, `JobConfig`, `SizeControl`, `InputInfo`, `InputStats`, `ToolInfo`, `WorstCell`, and the enums `DefectCode`, `Severity`, `Stage`, `Action`, `Outcome`, `Kernel`, `KernelChoice`, `OutputFormat`, `PartSource`, `AttemptOutcome`, `QualityMeasure` and `Setting`. The package ships type information (`py.typed`).
+`mesher` exports every report type: `Report`, `PartSummary`, `MeshSummary`, `DualSummary`, `RepairSummary`, `FeatureSummary`, `Record`, `Location`, `Remedy`, `Attempt`, `Summary`, `CodeCount`, `JobConfig`, `SizeControl`, `InputInfo`, `InputStats`, `ToolInfo`, `WorstCell`, and the enums `DefectCode`, `Severity`, `Stage`, `Action`, `Outcome`, `Kernel`, `KernelChoice`, `CellChoice`, `OutputFormat`, `PartSource`, `AttemptOutcome`, `QualityMeasure` and `Setting`. The package ships type information (`py.typed`).
 
 The types are generated from the schema by a Rust test, which CI runs: after changing report types, `UPDATE_SCHEMA=1 cargo test -p mesher-core --test schema`, then `UPDATE_REPORT_MODULE=1 cargo test -p mesher-py --test report_module` (it writes `crates/mesher-py/python/mesher/_schema.py`).
 

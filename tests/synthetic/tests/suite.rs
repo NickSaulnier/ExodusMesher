@@ -872,8 +872,10 @@ fn check_meshes(c: &Case, run: &Run, label: &str, failures: &mut Vec<String>) ->
         // part's dual where its gate accepts it, else its tets), as a case
         // and a Fluent file beside the tets'. `checkMesh` may fail them on
         // skewness alone (the user's decision, Nov 27, 2026: such duals are
-        // written, and stage 6 decides), which `allowed_failures` tells
-        // `check.sh`.
+        // written), but only where the gate warned of it: a dual whose
+        // boundary skewness, measured as `checkMesh` measures it, is over
+        // its limit. Those cases hold `allowed_failures` for `check.sh`, so
+        // a skewness failure the report did not foresee fails the check.
         match mesher_core::volume::dual_mesh(&run.meshes.meshed, &mut log) {
             Ok(d) => {
                 let case = std::path::Path::new(&root).join(format!("{}__dual", dir_name(label)));
@@ -884,12 +886,19 @@ fn check_meshes(c: &Case, run: &Run, label: &str, failures: &mut Vec<String>) ->
                             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
                             std::fs::write(&path, text).unwrap();
                         }
-                        std::fs::write(
-                            case.join("allowed_failures"),
-                            "skewness
+                        let warned = d.summaries.iter().any(|(_, s)| {
+                            s.accepted
+                                && s.boundary_max_skewness
+                                    > mesher_core::volume::MAX_BOUNDARY_SKEWNESS
+                        });
+                        if warned {
+                            std::fs::write(
+                                case.join("allowed_failures"),
+                                "skewness
 ",
-                        )
-                        .unwrap();
+                            )
+                            .unwrap();
+                        }
                     }
                     Err(e) => failures.push(format!("{label}: dual OpenFOAM case: {e:?}")),
                 }
@@ -976,7 +985,18 @@ fn check_dual(run: &Run, label: &str, failures: &mut Vec<String>, t: &mut DualTa
             .filter(|r| r.code == DefectCode::VolDualInvalid && r.severity == Severity::Warning)
             .count();
         let s = &out.summary;
+        let boundary_warnings = log
+            .records()
+            .iter()
+            .filter(|r| {
+                r.code == DefectCode::VolLowQuality
+                    && r.measured.contains_key("boundary_max_skewness")
+            })
+            .count();
+        let over =
+            s.accepted && s.boundary_max_skewness > mesher_core::volume::MAX_BOUNDARY_SKEWNESS;
         if s.accepted != out.dual.is_some()
+            || usize::from(over) != boundary_warnings
             || usize::from(!s.accepted) != fallbacks
             || (s.accepted && s.invalid_cells > 0)
             || out

@@ -1019,9 +1019,15 @@ pub struct DualSummary {
     pub max_volume_ratio: f64,
     pub max_size_ratio: f64,
     /// Over the faces of wall-adjacent cells (boundary faces by the line
-    /// from the cell's centre to the face's).
+    /// from the cell's centre to the face's; skewness on interior faces).
     pub wall_max_non_orthogonality_degrees: f64,
     pub wall_max_skewness: f64,
+    /// The largest skewness of a boundary face as `checkMesh` reports it:
+    /// the face centre's offset from the foot of the normal through the
+    /// cell's centre, over the larger of the face's reach in that direction
+    /// and two fifths of the centre's height above the face (as if the
+    /// cell's mirror image lay beyond it). `checkMesh` fails a mesh over 4.
+    pub boundary_max_skewness: f64,
     /// The largest angle between a face's triangles (about its nodes'
     /// average) and the face: 0 for planar faces.
     pub max_flatness_degrees: f64,

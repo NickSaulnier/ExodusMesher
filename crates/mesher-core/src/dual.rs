@@ -648,12 +648,66 @@ pub struct PolyQuality {
     pub max_flatness_degrees: f64,
     pub wall_cells: usize,
     pub wall_max_non_orthogonality_degrees: f64,
+    /// Over the interior faces of wall-adjacent cells.
     pub wall_max_skewness: f64,
+    /// The largest skewness of a boundary face as `checkMesh` reports it,
+    /// measured as [`boundary_skewness`] does (the interior faces' skewness
+    /// above is measured differently, as for tets).
+    pub boundary_max_skewness: f64,
     pub worst_non_orthogonality: Option<WorstAt>,
     pub worst_skewness: Option<WorstAt>,
     pub wall_worst_non_orthogonality: Option<WorstAt>,
     pub wall_worst_skewness: Option<WorstAt>,
+    pub boundary_worst_skewness: Option<WorstAt>,
     pub worst_size_ratio: Option<WorstAt>,
+}
+
+/// Face `k`'s nodes.
+fn face_nodes(faces: &FaceMesh, k: usize) -> &[u32] {
+    faces.faces.get(k)
+}
+
+/// A boundary face's skewness as `checkMesh` reports it, for the face
+/// (`nodes` on `points`, centre `centre`, area vector `area` out of the
+/// cell) of a cell whose centre is `cell`: the cell's mirror image beyond
+/// the face stands in for a neighbour, so the line between the two centres
+/// meets the face's plane at the foot of the normal through `cell`, and the
+/// skewness is the face centre's distance from that foot over the larger of
+/// a fifth of the centres' distance (twice `cell`'s height above the plane)
+/// and the face's reach in the direction of the offset (the largest
+/// distance, along it, from the centre to a node). Found to match
+/// `checkMesh`'s output to rounding (its cell skewness field on dual
+/// cases), not taken from its code. `None` for a face of no area or whose
+/// pyramid on `cell` is not positive (an invalid cell, for [`check`]).
+#[must_use]
+pub fn boundary_skewness(
+    points: &[Point3],
+    nodes: &[u32],
+    centre: Point3,
+    area: Point3,
+    cell: Point3,
+) -> Option<f64> {
+    let a = norm(area);
+    if a.is_nan() || a <= 0.0 {
+        return None;
+    }
+    let unit = scale(area, 1.0 / a);
+    let off = sub(centre, cell);
+    let h = dot(off, unit);
+    if h.is_nan() || h <= 0.0 {
+        return None;
+    }
+    let skew = sub(off, scale(unit, h));
+    let m = norm(skew);
+    if m.is_nan() || m <= 0.0 {
+        return Some(0.0);
+    }
+    let dir = scale(skew, 1.0 / m);
+    let reach = nodes
+        .iter()
+        .map(|&v| dot(dir, sub(points[v as usize], centre)).abs())
+        .fold(0.2 * 2.0 * h, f64::max);
+    Some(m / reach)
 }
 
 /// Keep `c` in `slot` if it is larger (ties to the lower cells).
@@ -710,17 +764,21 @@ pub fn quality(points: &[Point3], faces: &FaceMesh, geometry: &Geometry) -> Poly
         let c = faces.owner[k] as usize;
         wall[c] = true;
         let fc = g.face_centres[k];
-        if let Some(angle) = angle_degrees(sub(fc, g.cell_centres[c]), g.face_areas[k]) {
+        let cc = g.cell_centres[c];
+        let at = |value| WorstAt {
+            value,
+            tet: c,
+            neighbour: None,
+            point: fc,
+        };
+        if let Some(angle) = angle_degrees(sub(fc, cc), g.face_areas[k]) {
             q.wall_max_non_orthogonality_degrees = q.wall_max_non_orthogonality_degrees.max(angle);
-            keep_larger(
-                &mut q.wall_worst_non_orthogonality,
-                WorstAt {
-                    value: angle,
-                    tet: c,
-                    neighbour: None,
-                    point: fc,
-                },
-            );
+            keep_larger(&mut q.wall_worst_non_orthogonality, at(angle));
+        }
+        if let Some(skew) = boundary_skewness(points, face_nodes(faces, k), fc, g.face_areas[k], cc)
+        {
+            q.boundary_max_skewness = q.boundary_max_skewness.max(skew);
+            keep_larger(&mut q.boundary_worst_skewness, at(skew));
         }
     }
     q.wall_cells = wall.iter().filter(|&&w| w).count();
@@ -1375,6 +1433,38 @@ mod tests {
     /// A valid dual is left as it is; a dual with cells made invalid (its
     /// boundary vertices' cells squashed by flat tets at a wall) has them
     /// merged until valid, with fewer cells and the same volume.
+    #[test]
+    fn boundary_skewness_as_checkmesh_reports_it() {
+        // The unit square in z = 0, its area vector up, out of a cell below.
+        let points = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let nodes = [0u32, 1, 2, 3];
+        let (centre, area) = polygon(&points, &nodes);
+        assert_eq!(centre, [0.5, 0.5, 0.0]);
+        assert_eq!(area, [0.0, 0.0, 1.0]);
+        let skew = |cell| boundary_skewness(&points, &nodes, centre, area, cell);
+        // Straight below the centre: none.
+        assert_eq!(skew([0.5, 0.5, -0.3]), Some(0.0));
+        // Half a side off: the offset 0.5 over the face's reach, 0.5.
+        assert_eq!(skew([0.0, 0.5, -1.0]), Some(1.0));
+        // Far below, a fifth of the mirror distance (0.8) is the larger.
+        assert_eq!(skew([0.0, 0.5, -2.0]), Some(0.625));
+        // Diagonally off: the reach along the diagonal is a half-diagonal.
+        let d = skew([0.0, 0.0, -0.5]).unwrap();
+        assert!((d - 1.0).abs() < 1e-12, "{d}");
+        // A centre on or above the plane, or a face of no area: not measured.
+        assert_eq!(skew([0.5, 0.5, 0.0]), None);
+        assert_eq!(skew([0.2, 0.5, 0.4]), None);
+        assert_eq!(
+            boundary_skewness(&points, &nodes, centre, [0.0; 3], [0.5, 0.5, -1.0]),
+            None
+        );
+    }
+
     #[test]
     fn merging_fixes_flat_boundary_cells() {
         let points: Vec<Point3> = (0..8)

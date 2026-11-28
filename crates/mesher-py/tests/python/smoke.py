@@ -141,6 +141,16 @@ def typed(out, cube, run):
     assert dual.config.cells is mesher.CellChoice.DUAL, dual.config.cells
     assert dual.parts[0].dual.accepted and 0 < dual.parts[0].dual.cells < dual.parts[0].mesh.tets
     assert "faceoffsets" in (out / "dual" / "mesh.vtu").read_text()
+    # A dual run writes no .meshb, even when asked, and says so.
+    asked = mesher.run(cube, out / "dual_meshb", element_size=0.2, formats=["meshb"], cells="dual", timeout=600)
+    assert not (out / "dual_meshb" / "mesh.meshb").exists()
+    assert any(r.code is mesher.DefectCode.OUT_FORMAT_UNSUPPORTED for r in asked.records)
+    try:
+        asked.mesh()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a dual run's mesh() read a .meshb")
     for bad in [dict(element_size=0), dict(kernel="fastest"), dict(formats=["stl"])]:
         try:
             mesher.run(cube, out / "bad", **bad)

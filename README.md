@@ -129,6 +129,16 @@ Severities are `info`, `warning` (repaired; output still valid), `error` (blocks
 
 **[docs/report.md](docs/report.md)** is the full reference: every field, every defect code with its default severity and action, what the meshing records measure, the quality metrics, the exit codes, and the other output files.
 
+## Polyhedral dual (experimental)
+
+`--cells dual` (or `cells = "dual"` in a project file, `cells="dual"` in Python) writes each part's median dual instead of its tets: one polyhedral cell around each vertex of the final tet mesh, its boundary the tet mesh's surface exactly. Each dual is checked as a solver would see it, thin cells at the wall merged into neighbours, and a part whose dual stays invalid keeps its tets (`VOL_DUAL_INVALID`); the report's `dual` summary gives its size and quality ([report reference](docs/report.md#the-polyhedral-dual)). The polyhedra go to Exodus (`NSIDED` face blocks and `NFACED` element blocks), VTU, OpenFOAM and Fluent; Gmsh and libMeshb cannot hold them.
+
+Against the tets it comes from, in the in-house finite-volume solver (`mesher-fvm`, a manufactured Poisson problem; Milestone 21 in [PLAN.md](PLAN.md)): about a third of the cells, the same or a higher order of convergence, about the same error per cell (better on 7 of 10 refined geometries, within 13 % on the rest), and 0.15 of the solver iterations. Rerun the comparison with
+
+```bash
+cargo run --release -p mesher-synthetic --example dual_compare -- [obj files]
+```
+
 ## Development
 
 ```bash

@@ -53,6 +53,11 @@ pub const MAX_NON_ORTHOGONALITY_DEGREES: f64 = 70.0;
 /// `ImproveParams`).
 pub const MAX_SKEWNESS: f64 = 2.0;
 
+/// A polyhedral dual's boundary faces beyond this skewness, as `checkMesh`
+/// measures it (`dual::PolyQuality::boundary_max_skewness`), earn a quality
+/// warning: `checkMesh`'s own limit, so the warning marks a mesh it fails.
+pub const MAX_BOUNDARY_SKEWNESS: f64 = 4.0;
+
 /// The largest ratio between face neighbours' sizes (longest edges) before
 /// `VOL_GRADATION` warns. Measured Nov 22, 2026: stuffing, whose lattice
 /// halves its size at each level, never exceeds 2.85 (78 meshes); the
@@ -1389,6 +1394,7 @@ pub fn dual_gate(part: &MeshedPart, log: &mut RecordLog) -> DualOutcome {
         max_size_ratio: q.max_size_ratio,
         wall_max_non_orthogonality_degrees: q.wall_max_non_orthogonality_degrees,
         wall_max_skewness: q.wall_max_skewness,
+        boundary_max_skewness: q.boundary_max_skewness,
         max_flatness_degrees: q.max_flatness_degrees,
         worst_cells: located_worst(&[
             (
@@ -1463,6 +1469,15 @@ pub fn dual_gate(part: &MeshedPart, log: &mut RecordLog) -> DualOutcome {
                 .threshold("max_skewness", MAX_SKEWNESS)
                 .hint("dual faces whose centre is far from where the line joining their cells' centres crosses them (located: the worst); interpolation to the face loses accuracy there"),
             q.worst_skewness,
+        ));
+    }
+    if q.boundary_max_skewness > MAX_BOUNDARY_SKEWNESS {
+        log.push(located(
+            gate(DefectCode::VolLowQuality)
+                .measured("boundary_max_skewness", q.boundary_max_skewness)
+                .threshold("boundary_max_skewness", MAX_BOUNDARY_SKEWNESS)
+                .hint("a boundary face whose centre is far off to the side of its cell's centre, as checkMesh measures skewness at the wall (located: the worst); checkMesh fails the mesh on skewness"),
+            q.boundary_worst_skewness,
         ));
     }
     if q.max_size_ratio > MAX_SIZE_RATIO {
