@@ -283,4 +283,5 @@ Beside `report.json`, a run writes:
 - `repaired.obj`: the repaired surface.
 - `defects.vtp`: the findings' faces, edges and vertices, for ParaView.
 - `features.vtp`: the feature lines of every repaired part (as `features` counts them), one line cell per feature edge, with cell arrays `part` (1-based), `cause` (0 the angle, 1 a group boundary, 2 forced) and `curve` (within the part); written whenever a part was repaired.
+- `layers.vtu`: the boundary-layer prisms of every part with layer controls (`layers`), for inspection: VTK wedges (type 13), with cell arrays `part` (1-based), `layer` (1 at the wall), `face_layers` (the layers its wall face got) and `face_allowed` (the layers that face's columns allow). Written when some prism was built. Until the layers join the tet core (Milestone 23) the mesh files hold the tet mesh alone.
 - `project.toml`, when the GUI ran the job: the input, output directory and settings, for `mesher run project.toml`.

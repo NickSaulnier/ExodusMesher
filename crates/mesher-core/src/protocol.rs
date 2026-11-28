@@ -20,6 +20,9 @@ pub const REPAIRED_FILE: &str = "repaired.obj";
 /// Name of the feature lines of the repaired surfaces.
 pub const FEATURES_FILE: &str = "features.vtp";
 
+/// Name of the boundary-layer prisms (Milestone 22), for inspection.
+pub const LAYERS_FILE: &str = "layers.vtu";
+
 /// Names of the volume mesh files.
 pub const MESH_EXODUS_FILE: &str = "mesh.exo";
 pub const MESH_MSH_FILE: &str = "mesh.msh";

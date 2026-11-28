@@ -10,7 +10,120 @@ use std::fmt::Write as _;
 use mesher_core::mesh::{PolyMesh, VolumeMesh};
 
 const VTK_TETRA: u8 = 10;
+const VTK_WEDGE: u8 = 13;
 const VTK_POLYHEDRON: u8 = 42;
+
+/// One part's boundary-layer prisms, for [`vtu_layers_text`].
+#[derive(Debug, Clone, Copy)]
+pub struct LayerPart<'a> {
+    /// The part's 1-based number.
+    pub part: u32,
+    pub points: &'a [[f64; 3]],
+    /// Each prism's bottom (oriented away from its top) and then its top.
+    pub prisms: &'a [[u32; 6]],
+    /// Each prism's layer (1 at the wall) and wall face.
+    pub layer: &'a [u32],
+    pub face: &'a [u32],
+    /// Per wall face, the layers built and the layers its columns allow.
+    pub face_built: &'a [u32],
+    pub face_allowed: &'a [u32],
+}
+
+/// Render boundary-layer prisms as .vtu text: every prism a `VTK_WEDGE`
+/// (type 13; VTK's base is oriented towards the top, ours away from it, so
+/// both triangles are written reversed), the parts' points one after
+/// another, and cell arrays `part`,
+/// `layer`, `face_layers` (the layers its face got) and `face_allowed` (the
+/// layers its face's columns allow). Deterministic.
+#[must_use]
+pub fn vtu_layers_text(parts: &[LayerPart<'_>]) -> String {
+    let n_points: usize = parts.iter().map(|p| p.points.len()).sum();
+    let n_cells: usize = parts.iter().map(|p| p.prisms.len()).sum();
+    let mut s = String::new();
+    let _ = writeln!(s, r#"<?xml version="1.0"?>"#);
+    let _ = writeln!(
+        s,
+        r#"<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="UInt64">"#
+    );
+    let _ = writeln!(s, "  <UnstructuredGrid>");
+    let _ = writeln!(
+        s,
+        r#"    <Piece NumberOfPoints="{n_points}" NumberOfCells="{n_cells}">"#
+    );
+    let _ = writeln!(s, "      <Points>");
+    let _ = write!(
+        s,
+        r#"        <DataArray type="Float64" NumberOfComponents="3" format="ascii">"#
+    );
+    for part in parts {
+        for p in part.points {
+            let _ = write!(s, " {} {} {}", p[0], p[1], p[2]);
+        }
+    }
+    let _ = writeln!(s, " </DataArray>");
+    let _ = writeln!(s, "      </Points>");
+    let _ = writeln!(s, "      <Cells>");
+    let _ = write!(
+        s,
+        r#"        <DataArray type="Int64" Name="connectivity" format="ascii">"#
+    );
+    let mut base = 0u64;
+    for part in parts {
+        for q in part.prisms {
+            for k in [0, 2, 1, 3, 5, 4] {
+                let _ = write!(s, " {}", base + u64::from(q[k]));
+            }
+        }
+        base += part.points.len() as u64;
+    }
+    let _ = writeln!(s, " </DataArray>");
+    let _ = write!(
+        s,
+        r#"        <DataArray type="Int64" Name="offsets" format="ascii">"#
+    );
+    for k in 1..=n_cells {
+        let _ = write!(s, " {}", 6 * k);
+    }
+    let _ = writeln!(s, " </DataArray>");
+    let _ = write!(
+        s,
+        r#"        <DataArray type="UInt8" Name="types" format="ascii">"#
+    );
+    for _ in 0..n_cells {
+        let _ = write!(s, " {VTK_WEDGE}");
+    }
+    let _ = writeln!(s, " </DataArray>");
+    let _ = writeln!(s, "      </Cells>");
+    let _ = writeln!(s, r#"      <CellData Scalars="layer">"#);
+    let array = |s: &mut String, name: &str, value: &dyn Fn(&LayerPart<'_>, usize) -> u32| {
+        let _ = write!(
+            s,
+            r#"        <DataArray type="Int32" Name="{name}" format="ascii">"#
+        );
+        for part in parts {
+            for i in 0..part.prisms.len() {
+                let _ = write!(s, " {}", value(part, i));
+            }
+        }
+        let _ = writeln!(s, " </DataArray>");
+    };
+    let face = |p: &LayerPart<'_>, i: usize| p.face.get(i).copied().unwrap_or(0) as usize;
+    array(&mut s, "part", &|p, _| p.part);
+    array(&mut s, "layer", &|p, i| {
+        p.layer.get(i).copied().unwrap_or(0)
+    });
+    array(&mut s, "face_layers", &|p, i| {
+        p.face_built.get(face(p, i)).copied().unwrap_or(0)
+    });
+    array(&mut s, "face_allowed", &|p, i| {
+        p.face_allowed.get(face(p, i)).copied().unwrap_or(0)
+    });
+    let _ = writeln!(s, "      </CellData>");
+    let _ = writeln!(s, "    </Piece>");
+    let _ = writeln!(s, "  </UnstructuredGrid>");
+    let _ = writeln!(s, "</VTKFile>");
+    s
+}
 
 /// Render `mesh` as .vtu text. Deterministic.
 #[must_use]
@@ -203,4 +316,54 @@ pub fn vtu_poly_text(mesh: &PolyMesh) -> String {
     let _ = writeln!(s, "  </UnstructuredGrid>");
     let _ = writeln!(s, "</VTKFile>");
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wedges_are_written_in_vtk_order() {
+        // One prism: its base (oriented down, away from the top) at z = 0,
+        // its top at z = 1. VTK wants the base towards the top: reversed.
+        let points = [
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0],
+        ];
+        let part = LayerPart {
+            part: 2,
+            points: &points,
+            prisms: &[[0, 1, 2, 3, 4, 5]],
+            layer: &[1],
+            face: &[0],
+            face_built: &[3],
+            face_allowed: &[4],
+        };
+        let s = vtu_layers_text(&[part]);
+        assert!(s.contains(r#"NumberOfPoints="6" NumberOfCells="1""#), "{s}");
+        assert!(
+            s.contains(r#"Name="connectivity" format="ascii"> 0 2 1 3 5 4 </DataArray>"#),
+            "{s}"
+        );
+        assert!(
+            s.contains(r#"Name="types" format="ascii"> 13 </DataArray>"#),
+            "{s}"
+        );
+        assert!(
+            s.contains(r#"Name="part" format="ascii"> 2 </DataArray>"#),
+            "{s}"
+        );
+        assert!(
+            s.contains(r#"Name="face_layers" format="ascii"> 3 </DataArray>"#),
+            "{s}"
+        );
+        assert!(
+            s.contains(r#"Name="face_allowed" format="ascii"> 4 </DataArray>"#),
+            "{s}"
+        );
+    }
 }

@@ -508,7 +508,10 @@ fn layer_controls_are_summarized_and_unused_ones_recorded() {
     assert_eq!(ignored[0].measured["control"], 2);
     // The mesh files are the tet mesh, as without layers.
     assert!(dir.path().join("mesh.exo").exists());
-    assert!(!dir.path().join("layers.vtu").exists(), "stage 5 writes it");
+    // The prisms, for inspection: 12 faces of 4 layers, VTK wedges.
+    let vtu = std::fs::read_to_string(dir.path().join("layers.vtu")).unwrap();
+    assert!(vtu.contains(r#"NumberOfCells="48""#), "{}", &vtu[..300]);
+    assert_eq!(layers.prisms, 48);
 }
 
 #[test]

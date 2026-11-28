@@ -30,8 +30,10 @@
 
 use std::collections::BTreeSet;
 
+/// The prisms built, as `mesher_tet::layers` gives them.
+pub use mesher_tet::layers::Layers;
 use mesher_tet::layers::{
-    ColumnKind, ColumnSpec, DirectionParams, HeightParams, Layers, Reduction, Stop, build_layers,
+    ColumnKind, ColumnSpec, DirectionParams, HeightParams, Reduction, Stop, build_layers,
     column_heights, marching_directions,
 };
 

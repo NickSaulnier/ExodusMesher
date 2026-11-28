@@ -15,9 +15,9 @@ use mesher_core::diagnose::{Tolerances, check_part_pairs, diagnose, select_parts
 use mesher_core::mesh::{PolyMesh, VolumeMesh};
 use mesher_core::model::SurfaceModel;
 use mesher_core::protocol::{
-    FEATURES_FILE, Job, MESH_EXODUS_FILE, MESH_FLUENT_FILE, MESH_FOAM_DIR, MESH_MESHB_FILE,
-    MESH_MESHB_REFS_FILE, MESH_MSH_FILE, MESH_VTU_FILE, OVERLAY_FILE, REPAIRED_FILE, REPORT_FILE,
-    WorkerMessage,
+    FEATURES_FILE, Job, LAYERS_FILE, MESH_EXODUS_FILE, MESH_FLUENT_FILE, MESH_FOAM_DIR,
+    MESH_MESHB_FILE, MESH_MESHB_REFS_FILE, MESH_MSH_FILE, MESH_VTU_FILE, OVERLAY_FILE,
+    REPAIRED_FILE, REPORT_FILE, WorkerMessage,
 };
 use mesher_core::repair::{RepairedPart, repair};
 use mesher_core::volume::{MeshedPart, assemble, dual_mesh, mesh_parts};
@@ -161,12 +161,38 @@ fn process(
         .iter()
         .map(|r| mesher_core::features::part_features(model, r, &job.config))
         .collect();
+    let mut layers: Vec<(u32, mesher_core::layers::Layers)> = Vec::new();
     for (r, f) in repaired.iter().zip(&features) {
         if let Some(p) = report.parts.get_mut(r.part) {
             p.repair = Some(r.summary);
             p.features = Some(f.summary(&r.points));
-            p.layers = mesher_core::layers::part_layers(model, r, &job.config, log);
+            if let Some((summary, built)) =
+                mesher_core::layers::part_layer_mesh(model, r, &job.config, log)
+            {
+                p.layers = Some(summary);
+                layers.push((r.part as u32 + 1, built));
+            }
         }
+    }
+    // The boundary-layer prisms, for inspection (Milestone 22; the mesh
+    // files hold the tets until the layers join the core).
+    if layers.iter().any(|(_, l)| !l.prisms.is_empty()) {
+        let parts: Vec<mesher_io::vtu::LayerPart<'_>> = layers
+            .iter()
+            .map(|(part, l)| mesher_io::vtu::LayerPart {
+                part: *part,
+                points: &l.points,
+                prisms: &l.prisms,
+                layer: &l.prism_layer,
+                face: &l.prism_face,
+                face_built: &l.face_built,
+                face_allowed: &l.face_allowed,
+            })
+            .collect();
+        files.push((
+            LAYERS_FILE.to_owned(),
+            mesher_io::vtu::vtu_layers_text(&parts).into_bytes(),
+        ));
     }
     if !repaired.is_empty() {
         let causes: Vec<Vec<u8>> = features
