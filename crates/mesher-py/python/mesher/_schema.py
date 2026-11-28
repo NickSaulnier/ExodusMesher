@@ -666,9 +666,26 @@ class LayerPatch:
 class LayersSummary:
     """The boundary layers a part's controls ask for (Milestone 22)."""
 
+    border_columns: int
+    """Columns on the border of the faces with layers, kept on the faces
+    beside them (on their plane, or the line two planes share).
+    """
+
     controls: Tuple[LayerPatch, ...]
     """Each control that covers some of the part's faces, in the order
     listed.
+    """
+
+    corner_columns: int
+    """Columns with no direction leaning less than the limit (80 degrees)
+    from every face with layers around them: sharp edges and corners the
+    layers must split or stop at.
+    """
+
+    curved_border_columns: int
+    """Of them, columns beside faces on more than two planes (a curved
+    neighbour): kept on the plane of their average normal, so the layers'
+    side faces only approximate those faces.
     """
 
     faces: int
@@ -677,12 +694,21 @@ class LayersSummary:
     vertices: int
     """Their vertices (the columns layers grow along)."""
 
+    worst_lean_degrees: float
+    """The largest angle between a column and the inward normal of a face
+    it grows from, degrees.
+    """
+
     @classmethod
     def _parse(cls, v: Mapping[str, Any]) -> LayersSummary:
         return cls(
+            border_columns=v["border_columns"],
             controls=tuple(LayerPatch._parse(e0) for e0 in v["controls"]),
+            corner_columns=v["corner_columns"],
+            curved_border_columns=v["curved_border_columns"],
             faces=v["faces"],
             vertices=v["vertices"],
+            worst_lean_degrees=float(v["worst_lean_degrees"]),
         )
 
 

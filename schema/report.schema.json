@@ -970,12 +970,30 @@
       "description": "The boundary layers a part's controls ask for (Milestone 22).",
       "type": "object",
       "properties": {
+        "border_columns": {
+          "description": "Columns on the border of the faces with layers, kept on the faces\nbeside them (on their plane, or the line two planes share).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "controls": {
           "description": "Each control that covers some of the part's faces, in the order\nlisted.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/LayerPatch"
           }
+        },
+        "corner_columns": {
+          "description": "Columns with no direction leaning less than the limit (80 degrees)\nfrom every face with layers around them: sharp edges and corners the\nlayers must split or stop at.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "curved_border_columns": {
+          "description": "Of them, columns beside faces on more than two planes (a curved\nneighbour): kept on the plane of their average normal, so the layers'\nside faces only approximate those faces.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
         "faces": {
           "description": "Faces with layers, of the part's faces.",
@@ -988,11 +1006,20 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "worst_lean_degrees": {
+          "description": "The largest angle between a column and the inward normal of a face\nit grows from, degrees.",
+          "type": "number",
+          "format": "double"
         }
       },
       "required": [
         "faces",
         "vertices",
+        "border_columns",
+        "curved_border_columns",
+        "corner_columns",
+        "worst_lean_degrees",
         "controls"
       ]
     },

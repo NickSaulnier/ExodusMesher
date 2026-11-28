@@ -107,6 +107,25 @@ fn only_named_faces_get_layers() {
     assert!((all.total_height - 0.01 * (1.0 + 1.2 + 1.44)).abs() < 1e-15);
     assert_eq!((all.y_plus, all.skin_friction), (None, None));
     assert!(ignored(&model, &parts, &config).is_empty());
+    // Every face of `b` has layers: no border; its corners lean 54.74
+    // degrees from each of their three faces (stage 2).
+    assert_eq!((b.border_columns, b.corner_columns), (0, 0));
+    assert!(
+        (b.worst_lean_degrees - 54.7356).abs() < 1e-3,
+        "{}",
+        b.worst_lean_degrees
+    );
+
+    // The lid alone: its four corners are columns on the border, kept on
+    // the line two side walls share, straight down.
+    let config = JobConfig {
+        layers: vec![control(Some("b"), Some("lid"), 3, 0.01)],
+        ..JobConfig::default()
+    };
+    let lid = part_layers(&model, by_name("b"), &config).unwrap();
+    assert_eq!((lid.faces, lid.vertices, lid.border_columns), (2, 4, 4));
+    assert_eq!((lid.curved_border_columns, lid.corner_columns), (0, 0));
+    assert!(lid.worst_lean_degrees < 1e-6, "{}", lid.worst_lean_degrees);
 
     // A group control without a part covers that group in every part.
     let config = JobConfig {

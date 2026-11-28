@@ -968,6 +968,20 @@ pub struct LayersSummary {
     pub faces: u64,
     /// Their vertices (the columns layers grow along).
     pub vertices: u64,
+    /// Columns on the border of the faces with layers, kept on the faces
+    /// beside them (on their plane, or the line two planes share).
+    pub border_columns: u64,
+    /// Of them, columns beside faces on more than two planes (a curved
+    /// neighbour): kept on the plane of their average normal, so the layers'
+    /// side faces only approximate those faces.
+    pub curved_border_columns: u64,
+    /// Columns with no direction leaning less than the limit (80 degrees)
+    /// from every face with layers around them: sharp edges and corners the
+    /// layers must split or stop at.
+    pub corner_columns: u64,
+    /// The largest angle between a column and the inward normal of a face
+    /// it grows from, degrees.
+    pub worst_lean_degrees: f64,
     /// Each control that covers some of the part's faces, in the order
     /// listed.
     pub controls: Vec<LayerPatch>,

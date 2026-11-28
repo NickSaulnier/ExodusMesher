@@ -12,8 +12,13 @@
 //! range), matches no selected part, names a group with no faces there,
 //! names neither a part nor a group, or is covered everywhere by later ones
 //! is a `BL_CONTROL_IGNORED` warning.
+//!
+//! Stage 2: each part's summary counts its columns by how their marching
+//! directions were found (`mesher_tet::layers::marching_directions`).
 
 use std::collections::BTreeSet;
+
+use mesher_tet::layers::{ColumnKind, DirectionParams, marching_directions};
 
 use crate::features::face_groups;
 use crate::model::SurfaceModel;
@@ -181,6 +186,8 @@ pub fn part_layers(
     if faces == 0 {
         return None;
     }
+    let wall: Vec<bool> = controls.iter().map(Option::is_some).collect();
+    let columns = marching_directions(&r.points, &r.faces, &wall, &DirectionParams::default());
     let patches = config
         .layers
         .iter()
@@ -205,6 +212,11 @@ pub fn part_layers(
     Some(LayersSummary {
         faces,
         vertices: vertices.len() as u64,
+        border_columns: (columns.count(ColumnKind::Border)
+            + columns.count(ColumnKind::BorderCurved)) as u64,
+        curved_border_columns: columns.count(ColumnKind::BorderCurved) as u64,
+        corner_columns: columns.count(ColumnKind::Corner) as u64,
+        worst_lean_degrees: columns.worst_lean_degrees(),
         controls: patches,
     })
 }
