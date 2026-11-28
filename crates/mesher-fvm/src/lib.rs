@@ -2,7 +2,13 @@
 //! is usable by a finite-volume code.
 //!
 //! Solves `-∇²φ = f` with Dirichlet values on the boundary, one unknown per
-//! tetrahedron at its centroid. Across a face with area vector `S` and
+//! cell at its centroid, on tetrahedra ([`solve_with`]) or on any polyhedral
+//! mesh given by its faces ([`solve_polyhedra`]). Both go through one path:
+//! the tets' faces are listed as triangles, and the geometry of every mesh
+//! comes from its faces as a polyhedral solver computes it (each face split
+//! into triangles about its nodes' average, giving its area vector and
+//! centroid; each cell's volume and centroid from the pyramids its faces make
+//! with the average of its faces' centres). Across a face with area vector `S` and
 //! centroid-to-centroid vector `d`, the diffusive flux `S·∇φ` is split as in
 //! OpenFOAM's over-relaxed corrected Laplacian: an orthogonal part
 //! `Δ = (S·S)/(S·d) d`, treated implicitly as `|Δ|/|d| (φN − φP)`, plus an
@@ -44,6 +50,12 @@ pub enum FvmError {
     Degenerate {
         cell: usize,
     },
+    /// A face of a polyhedral mesh is not usable: fewer than three nodes, a
+    /// node, owner or neighbour out of range, or a neighbour equal to its
+    /// owner.
+    BadFace {
+        face: usize,
+    },
     NotConverged {
         iterations: usize,
     },
@@ -54,6 +66,7 @@ impl std::fmt::Display for FvmError {
         match self {
             FvmError::Empty => write!(f, "no cells"),
             FvmError::Degenerate { cell } => write!(f, "cell {cell} is degenerate"),
+            FvmError::BadFace { face } => write!(f, "face {face} is not usable"),
             FvmError::NotConverged { iterations } => {
                 write!(
                     f,
@@ -156,6 +169,21 @@ impl Csr {
     }
 }
 
+/// A polyhedral mesh by its faces, as OpenFOAM and Fluent hold one.
+#[derive(Debug, Clone, Copy)]
+pub struct Polyhedra<'a> {
+    pub points: &'a [Point3],
+    /// Each face's nodes, in order around it, listed out of its owner (the
+    /// right-hand normal points away from the owner).
+    pub faces: &'a [&'a [u32]],
+    /// Per face.
+    pub owner: &'a [u32],
+    /// Per internal face: faces `0..neighbour.len()` are internal, the rest
+    /// on the boundary.
+    pub neighbour: &'a [u32],
+    pub cells: usize,
+}
+
 struct Face {
     owner: usize,
     /// `None` on the boundary.
@@ -163,6 +191,13 @@ struct Face {
     /// Area vector, outward from the owner.
     s: Point3,
     centroid: Point3,
+}
+
+/// What the solver needs of a mesh.
+struct Geometry {
+    faces: Vec<Face>,
+    centroids: Vec<Point3>,
+    volumes: Vec<f64>,
 }
 
 /// Solve with the default (corrected) scheme.
@@ -176,7 +211,8 @@ pub fn solve_manufactured(
 }
 
 /// Solve `-∇²φ = source` with `φ = exact` on the boundary and compare with
-/// `exact` at the cell centroids.
+/// `exact` at the cell centroids, on positively oriented tets: their faces
+/// as triangles through [`solve_polyhedra`].
 pub fn solve_with(
     points: &[Point3],
     tets: &[[u32; 4]],
@@ -188,33 +224,17 @@ pub fn solve_with(
     if n == 0 {
         return Err(FvmError::Empty);
     }
-    let corners = |t: &[u32; 4]| t.map(|v| points[v as usize]);
-    let mean = |p: &[Point3]| {
-        let k = p.len() as f64;
-        [0, 1, 2].map(|i| p.iter().map(|q| q[i]).sum::<f64>() / k)
-    };
-    let centroids: Vec<Point3> = tets.iter().map(|t| mean(&corners(t))).collect();
-    let volumes: Vec<f64> = tets
-        .iter()
-        .map(|t| {
-            let p = corners(t);
-            dot(sub(p[1], p[0]), cross(sub(p[2], p[0]), sub(p[3], p[0]))) / 6.0
-        })
-        .collect();
-    if let Some(cell) = volumes.iter().position(|&v| v <= 0.0 || !v.is_finite()) {
-        return Err(FvmError::Degenerate { cell });
-    }
-
-    // Faces, interior in discovery order, then boundary sorted.
+    // Faces, interior in discovery order, then boundary sorted; each listed
+    // out of its owner.
     let mut open: std::collections::HashMap<[u32; 3], (usize, usize)> =
         std::collections::HashMap::with_capacity(2 * n);
-    let mut raw: Vec<(usize, Option<usize>, usize)> = Vec::with_capacity(2 * n);
+    let mut internal: Vec<(usize, usize, usize)> = Vec::with_capacity(2 * n);
     for (i, t) in tets.iter().enumerate() {
         for (k, f) in OUTWARD.iter().enumerate() {
             let mut key = f.map(|j| t[j]);
             key.sort_unstable();
             match open.remove(&key) {
-                Some((j, kj)) => raw.push((j, Some(i), kj)),
+                Some((j, kj)) => internal.push((j, i, kj)),
                 None => {
                     open.insert(key, (i, k));
                 }
@@ -223,32 +243,179 @@ pub fn solve_with(
     }
     let mut boundary: Vec<(usize, usize)> = open.into_values().collect();
     boundary.sort_unstable();
-    raw.extend(boundary.into_iter().map(|(i, k)| (i, None, k)));
-    let mut faces = Vec::with_capacity(raw.len());
-    for (owner, neighbour, k) in raw {
-        let f = OUTWARD[k].map(|m| points[tets[owner][m] as usize]);
-        let s = scale(cross(sub(f[1], f[0]), sub(f[2], f[0])), 0.5);
-        if norm(s) <= 0.0 {
+    let sides: Vec<(usize, usize)> = internal
+        .iter()
+        .map(|&(owner, _, k)| (owner, k))
+        .chain(boundary.iter().copied())
+        .collect();
+    let nodes: Vec<[u32; 3]> = sides
+        .iter()
+        .map(|&(owner, k)| OUTWARD[k].map(|m| tets[owner][m]))
+        .collect();
+    let faces: Vec<&[u32]> = nodes.iter().map(<[u32; 3]>::as_slice).collect();
+    let owner: Vec<u32> = sides.iter().map(|&(o, _)| o as u32).collect();
+    let neighbour: Vec<u32> = internal.iter().map(|&(_, q, _)| q as u32).collect();
+    let mesh = Polyhedra {
+        points,
+        faces: &faces,
+        owner: &owner,
+        neighbour: &neighbour,
+        cells: n,
+    };
+    solve_polyhedra(&mesh, exact, source, scheme)
+}
+
+/// Solve `-∇²φ = source` with `φ = exact` on the boundary and compare with
+/// `exact` at the cell centroids, on a polyhedral mesh (tets included).
+///
+/// # Errors
+/// [`FvmError::Empty`] with no cells, [`FvmError::BadFace`] for a face the
+/// layout of [`Polyhedra`] does not allow, [`FvmError::Degenerate`] for a
+/// cell of no volume (or no faces) or a face of no area, and
+/// [`FvmError::NotConverged`].
+pub fn solve_polyhedra(
+    mesh: &Polyhedra<'_>,
+    exact: &dyn Fn(Point3) -> f64,
+    source: &dyn Fn(Point3) -> f64,
+    scheme: Scheme,
+) -> Result<PoissonResult, FvmError> {
+    let g = geometry(mesh)?;
+    solve_on(&g, exact, source, scheme)
+}
+
+/// A mesh's geometry from its faces.
+fn geometry(mesh: &Polyhedra<'_>) -> Result<Geometry, FvmError> {
+    let n = mesh.cells;
+    if n == 0 {
+        return Err(FvmError::Empty);
+    }
+    let np = mesh.points.len();
+    if mesh.owner.len() != mesh.faces.len() || mesh.neighbour.len() > mesh.faces.len() {
+        return Err(FvmError::BadFace {
+            face: mesh.owner.len().min(mesh.faces.len()),
+        });
+    }
+    let mut faces = Vec::with_capacity(mesh.faces.len());
+    for (k, nodes) in mesh.faces.iter().enumerate() {
+        let owner = mesh.owner[k] as usize;
+        let neighbour = mesh.neighbour.get(k).map(|&q| q as usize);
+        if nodes.len() < 3
+            || nodes.iter().any(|&v| v as usize >= np)
+            || owner >= n
+            || neighbour.is_some_and(|q| q >= n || q == owner)
+        {
+            return Err(FvmError::BadFace { face: k });
+        }
+        let (centroid, s) = polygon(mesh.points, nodes);
+        if !(norm(s) > 0.0 && norm(s).is_finite()) {
             return Err(FvmError::Degenerate { cell: owner });
         }
         faces.push(Face {
             owner,
             neighbour,
             s,
-            centroid: mean(&f),
+            centroid,
         });
     }
+    // Each cell's centre estimate (its faces' centres averaged), then its
+    // volume and centroid from the pyramids on it.
+    let mut estimate = vec![[0.0f64; 3]; n];
+    let mut count = vec![0usize; n];
+    for f in &faces {
+        for (c, _) in sides(f) {
+            estimate[c] = add(estimate[c], f.centroid);
+            count[c] += 1;
+        }
+    }
+    if let Some(cell) = count.iter().position(|&m| m == 0) {
+        return Err(FvmError::Degenerate { cell });
+    }
+    for (e, &m) in estimate.iter_mut().zip(&count) {
+        *e = scale(*e, 1.0 / m as f64);
+    }
+    let mut volumes = vec![0.0f64; n];
+    let mut moments = vec![[0.0f64; 3]; n];
+    for f in &faces {
+        for (c, out) in sides(f) {
+            let v = out * dot(f.s, sub(f.centroid, estimate[c])) / 3.0;
+            let centroid = add(scale(f.centroid, 0.75), scale(estimate[c], 0.25));
+            volumes[c] += v;
+            moments[c] = add(moments[c], scale(centroid, v));
+        }
+    }
+    if let Some(cell) = volumes.iter().position(|&v| !(v > 0.0 && v.is_finite())) {
+        return Err(FvmError::Degenerate { cell });
+    }
+    let centroids = moments
+        .iter()
+        .zip(&volumes)
+        .map(|(&m, &v)| scale(m, 1.0 / v))
+        .collect();
+    Ok(Geometry {
+        faces,
+        centroids,
+        volumes,
+    })
+}
+
+/// A face's centroid and area vector: the triangles about its nodes'
+/// average, summed and area-weighted.
+fn polygon(points: &[Point3], nodes: &[u32]) -> (Point3, Point3) {
+    let sum = nodes
+        .iter()
+        .fold([0.0; 3], |s, &v| add(s, points[v as usize]));
+    let a = scale(sum, 1.0 / nodes.len() as f64);
+    let mut area = [0.0; 3];
+    let mut weighted = [0.0; 3];
+    let mut total = 0.0;
+    for (i, &u) in nodes.iter().enumerate() {
+        let w = nodes[(i + 1) % nodes.len()];
+        let (pu, pw) = (points[u as usize], points[w as usize]);
+        let t = scale(cross(sub(pu, a), sub(pw, a)), 0.5);
+        let m = norm(t);
+        area = add(area, t);
+        weighted = add(weighted, scale(add(add(a, pu), pw), m / 3.0));
+        total += m;
+    }
+    let centroid = if total > 0.0 {
+        scale(weighted, 1.0 / total)
+    } else {
+        a
+    };
+    (centroid, area)
+}
+
+/// The cells on a face: its owner (the face out of it, sign 1) and its
+/// neighbour (sign -1), if any.
+fn sides(f: &Face) -> impl Iterator<Item = (usize, f64)> {
+    [Some((f.owner, 1.0)), f.neighbour.map(|q| (q, -1.0))]
+        .into_iter()
+        .flatten()
+}
+
+/// Assemble and solve on a mesh's geometry.
+fn solve_on(
+    g: &Geometry,
+    exact: &dyn Fn(Point3) -> f64,
+    source: &dyn Fn(Point3) -> f64,
+    scheme: Scheme,
+) -> Result<PoissonResult, FvmError> {
+    let (faces, centroids, volumes) = (&g.faces, &g.centroids, &g.volumes);
+    let n = centroids.len();
 
     // Orthogonal parts (implicit) and corrections (explicit).
-    let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(7 * n);
+    let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(2 * faces.len() + n);
     let mut rhs: Vec<f64> = (0..n).map(|i| source(centroids[i]) * volumes[i]).collect();
     let mut correction: Vec<Point3> = Vec::with_capacity(faces.len());
-    for f in &faces {
+    for f in faces {
         let other = f.neighbour.map_or(f.centroid, |q| centroids[q]);
         let d = sub(other, centroids[f.owner]);
         let sd = dot(f.s, d).max(1e-6 * norm(f.s) * norm(d));
         let delta = scale(d, dot(f.s, f.s) / sd);
         let a = norm(delta) / norm(d);
+        if !a.is_finite() {
+            return Err(FvmError::Degenerate { cell: f.owner });
+        }
         correction.push(sub(f.s, delta));
         match f.neighbour {
             Some(q) => {
@@ -269,7 +436,7 @@ pub fn solve_with(
     if scheme == Scheme::Corrected {
         for _ in 0..60 {
             passes += 1;
-            let grad = gradients(&faces, &centroids, &x, exact);
+            let grad = gradients(faces, centroids, &x, exact);
             let mut b = rhs.clone();
             for (f, k) in faces.iter().zip(&correction) {
                 let g = match f.neighbour {
