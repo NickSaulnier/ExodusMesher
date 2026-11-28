@@ -9,6 +9,8 @@
 //! half: on the walls beside, or inside).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use mesher_core::diagnose::{Tolerances, check_part_pairs, diagnose, select_parts};
 use mesher_core::layers::{face_controls, part_layer_mesh};
 use mesher_core::repair::repair;
@@ -138,31 +140,144 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
             .collect::<Vec<_>>()
     };
 
-    // Every wall face has its layers, or a record says why.
+    // The records' locations: the model faces and vertices they list (none
+    // capped in these cases).
+    let layer_records = || {
+        records.iter().filter(|x| {
+            matches!(
+                x.code,
+                DefectCode::BlLayersReduced | DefectCode::BlCollision
+            )
+        })
+    };
+    assert!(
+        layer_records().all(|x| !x.measured.contains_key("faces_total")
+            && !x.measured.contains_key("vertices_total")),
+        "a location list was capped"
+    );
+    let listed_faces: BTreeSet<u32> = layer_records()
+        .flat_map(|x| x.location.faces.iter().copied())
+        .collect();
+    let listed_vertices: BTreeSet<u32> = layer_records()
+        .filter(|x| x.code == DefectCode::BlLayersReduced)
+        .flat_map(|x| x.location.vertices.iter().copied())
+        .collect();
+    let face_origin = |f: usize| r.face_origin[f].unwrap();
+    let vertex_origin = |v: u32| r.vertex_origin[v as usize].unwrap();
+
+    // Every wall face with fewer layers than asked is listed by a record of
+    // why: `fewer_layers` where its columns allow fewer, a `BL_COLLISION` of
+    // its stop's cause where it stopped below them.
     let controls = face_controls(&model, r, config);
+    let asked_of = |f: usize| controls[f].map_or(0, |c| config.layers[c].layers);
     for (f, c) in controls.iter().enumerate() {
-        let Some(c) = *c else {
+        if c.is_none() {
             assert_eq!(l.face_built[f], 0);
             continue;
-        };
-        let asked = config.layers[c].layers;
-        if l.face_built[f] == asked {
-            continue;
         }
+        let asked = asked_of(f);
         if l.face_allowed[f] < asked {
             assert!(
-                !of(DefectCode::BlLayersReduced, "fewer_layers").is_empty(),
-                "face {f}"
+                of(DefectCode::BlLayersReduced, "fewer_layers")
+                    .iter()
+                    .any(|x| x.location.faces.contains(&face_origin(f))),
+                "face {f} has fewer layers, unlisted"
             );
         }
         if l.face_built[f] < l.face_allowed[f] {
             let stop = l.stops.iter().find(|s| s.0 as usize == f).unwrap();
             assert!(
-                !of(DefectCode::BlCollision, stop.2.as_str()).is_empty(),
-                "face {f}"
+                of(DefectCode::BlCollision, stop.2.as_str())
+                    .iter()
+                    .any(|x| x.location.faces.contains(&face_origin(f))),
+                "face {f} stopped, unlisted"
             );
         }
     }
+
+    // Every wall vertex has its full layers (every face around it all it
+    // asks for, its column the full height) or a located record: its faces
+    // listed, or, where its column is lower than asked, the vertex itself
+    // listed by a `BL_LAYERS_REDUCED`. Columns traced up the prisms, each
+    // corner's top above its bottom; heights measured from the points.
+    let n0 = r.points.len() as u32;
+    let mut column: Vec<Option<(u32, u32)>> = vec![None; l.points.len()];
+    let mut order: Vec<usize> = (0..l.prisms.len()).collect();
+    order.sort_by_key(|&i| l.prism_layer[i]);
+    for &i in &order {
+        let q = l.prisms[i];
+        for j in 0..3 {
+            let (bottom, top) = (q[j], q[j + 3]);
+            let (v, k) = if bottom < n0 {
+                (bottom, 0)
+            } else {
+                column[bottom as usize].unwrap()
+            };
+            assert_eq!(k + 1, l.prism_layer[i], "prism {i}'s corner {j}");
+            let up = Some((v, k + 1));
+            assert!(column[top as usize].is_none_or(|c| Some(c) == up));
+            column[top as usize] = up;
+        }
+    }
+    let mut reach: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    for (p, c) in column.iter().enumerate() {
+        if let Some((v, k)) = *c {
+            let e = reach.entry(v).or_insert((0, p as u32));
+            if k > e.0 {
+                *e = (k, p as u32);
+            }
+        }
+    }
+    let total = s.controls.last().unwrap().total_height;
+    let mut faces_at: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (f, face) in r.faces.iter().enumerate() {
+        if controls[f].is_some() {
+            for &v in face {
+                faces_at.entry(v).or_default().push(f);
+            }
+        }
+    }
+    let (mut full, mut located) = (0, 0);
+    for (&v, around) in &faces_at {
+        let asked = around.iter().map(|&f| asked_of(f)).max().unwrap();
+        let short: Vec<usize> = around
+            .iter()
+            .copied()
+            .filter(|&f| l.face_built[f] < asked_of(f))
+            .collect();
+        let (k, top) = reach.get(&v).copied().unwrap_or((0, v));
+        let height = {
+            let (a, b) = (r.points[v as usize], l.points[top as usize]);
+            ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt()
+        };
+        assert!(
+            height <= total * (1.0 + 1e-9),
+            "vertex {v} above its height"
+        );
+        let lower = k == asked && height < total * (1.0 - 1e-9);
+        if short.is_empty() && k == asked && !lower {
+            full += 1;
+            continue;
+        }
+        if lower {
+            assert!(
+                listed_vertices.contains(&vertex_origin(v)),
+                "vertex {v}'s column is lower ({height} of {total}), unlisted"
+            );
+        }
+        for &f in &short {
+            assert!(
+                listed_faces.contains(&face_origin(f)),
+                "vertex {v}'s face {f}"
+            );
+        }
+        assert!(
+            listed_vertices.contains(&vertex_origin(v)) || !short.is_empty(),
+            "vertex {v} without its full layers, unlisted"
+        );
+        located += 1;
+    }
+    assert_eq!(full + located, s.vertices as usize);
     if s.reduced_columns > 0 {
         assert!(
             records.iter().any(|x| x.code == DefectCode::BlLayersReduced
@@ -171,6 +286,7 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
             "reduced columns without a located record"
         );
     }
+    eprintln!("{full} wall vertices full, {located} located");
 
     // Every prism valid: its six corners, by exact orientation.
     let at = |i: u32| l.points[i as usize];
@@ -202,6 +318,28 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
                 "tops of prisms {i} and {j} cross"
             );
         }
+    }
+
+    // No top crosses the walls (all pairs, exact; tops share no vertex with
+    // the surface), and none crosses an end cap: every layer point in
+    // 0 <= z <= 1 exactly, so a top can only touch a cap, never cross it.
+    for (f, face) in r.faces.iter().enumerate() {
+        if controls[f].is_none() {
+            continue;
+        }
+        let w = face.map(|v| r.points[v as usize]);
+        for (i, &u) in tops.iter().enumerate() {
+            assert!(
+                !faces_intersect(u, u.map(at), *face, w),
+                "top of prism {i} crosses wall face {f}"
+            );
+        }
+    }
+    for p in &l.points[r.points.len()..] {
+        assert!(
+            (0.0..=1.0).contains(&p[2]),
+            "layer point {p:?} beyond a cap"
+        );
     }
 
     // Every layer point inside the volume, but those of the border columns,

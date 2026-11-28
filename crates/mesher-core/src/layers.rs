@@ -337,6 +337,7 @@ fn record_stops(
                 .measured("faces", fewer.len() as u64)
                 .measured("asked_layers", u64::from(asked[f]))
                 .measured("given_layers", u64::from(built.face_allowed[f]))
+                .faces(model_faces(r, fewer.iter().copied()))
                 .point(centroid(r, f))
                 .hint("these faces get no more layers than the fewest of their columns: a corner's (none), or at a border with a control of fewer layers"),
         );
@@ -365,15 +366,24 @@ fn record_stops(
                 .measured("layer", u64::from(k))
                 .measured("given_layers", u64::from(k - 1))
                 .measured("asked_layers", u64::from(asked[f as usize]))
+                .faces(model_faces(r, stopped.iter().map(|s| s.0 as usize)))
                 .point(centroid(r, f as usize))
                 .hint(hint),
         );
     }
 }
 
+/// The model triangles the repaired faces `faces` came from (fill faces
+/// have none), for a record's location.
+fn model_faces(r: &RepairedPart, faces: impl Iterator<Item = usize>) -> Vec<u32> {
+    faces
+        .filter_map(|f| r.face_origin.get(f).copied().flatten())
+        .collect()
+}
+
 /// One `BL_LAYERS_REDUCED` warning per cause of reduction in the part, at
 /// its worst column (the smallest share of its asked height), with how many
-/// columns it reduced.
+/// columns it reduced and their model vertices (those that came from one).
 fn record_reductions(
     r: &RepairedPart,
     vertices: &[u32],
@@ -389,11 +399,18 @@ fn record_reductions(
     ] {
         let mut count = 0u64;
         let mut worst: Option<(f64, usize)> = None;
+        let mut located = Vec::new();
         for (i, &red) in heights.reductions.iter().enumerate() {
             if red != why {
                 continue;
             }
             count += 1;
+            if let Some(o) = vertices
+                .get(i)
+                .and_then(|&v| r.vertex_origin.get(v as usize).copied().flatten())
+            {
+                located.push(o);
+            }
             let ratio = if heights.asked[i] > 0.0 {
                 heights.given[i] / heights.asked[i]
             } else {
@@ -426,6 +443,7 @@ fn record_reductions(
             .measured("asked_height", heights.asked[i])
             .measured("given_height", heights.given[i])
             .measured("height_ratio", ratio)
+            .vertex_set(located)
             .hint(hint);
         if let Some(&v) = vertices.get(i) {
             rec = rec.point(r.points[v as usize]);

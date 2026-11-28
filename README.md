@@ -139,6 +139,24 @@ Against the tets it comes from, in the in-house finite-volume solver (`mesher-fv
 cargo run --release -p mesher-synthetic --example dual_compare -- [obj files]
 ```
 
+## Boundary layers (in progress)
+
+Prism layers grow from the walls a project names, by part or by patch (an OBJ group):
+
+```toml
+[[settings.layers]]
+group = "wall"
+layers = 5
+growth = 1.2
+first_height = 0.001        # model units; or y_plus with reynolds and reference_length
+```
+
+Each wall vertex gets a column leaning into the volume. Columns are lowered where the layers do not fit (narrow gaps, converging walls, sharp corners), and a face's layers stop below any prism that would invert or cross the surface or other layers, checked by exact predicates. Every reduction and stop is a located record (`BL_LAYERS_REDUCED`, `BL_COLLISION`), and each part's `layers` summary counts them ([report reference](docs/report.md#boundary-layers)). For now the prisms are written to `layers.vtu` for inspection; joining them to the tet mesh, with prisms in every output format, is Milestone 23. Try them on any model with
+
+```bash
+cargo run --release -p mesher-synthetic --example layers -- model.obj
+```
+
 ## Development
 
 ```bash
