@@ -141,6 +141,7 @@ pub fn mesh_parts(
 ) -> Result<MeshOutcome, InternalError> {
     crate::features::record_ignored_overrides(model, repaired, config, log);
     crate::sizes::record_ignored_controls(model, repaired, config, log);
+    crate::layers::record_ignored_controls(model, repaired, config, log);
     let mut outcome = MeshOutcome::default();
     for r in repaired {
         mesh_part(model, r, config, log, &mut outcome)?;

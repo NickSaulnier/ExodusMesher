@@ -474,6 +474,44 @@ fn a_fluent_file_is_written_when_chosen() {
 /// when chosen, information under the default formats (the exit code stays
 /// clean).
 #[test]
+fn layer_controls_are_summarized_and_unused_ones_recorded() {
+    use mesher_core::LayerControl;
+    let dir = tempfile::tempdir().unwrap();
+    let mut job = job_for(&fixture("cube.obj"), dir.path());
+    let control = |part: &str| LayerControl {
+        part: Some(part.to_owned()),
+        group: None,
+        layers: 4,
+        growth: 1.25,
+        first_height: Some(0.01),
+        y_plus: None,
+        reynolds: None,
+        reference_length: None,
+    };
+    job.config.layers = vec![control("1"), control("nosuch")];
+    let run = run_job(&job, dir.path());
+    assert_eq!(run.exit_code, 10, "the unused control is a warning");
+    let report = run.report_file.unwrap();
+    let p = &report.parts[0];
+    let layers = p.layers.as_ref().unwrap();
+    assert_eq!(layers.faces, p.triangles);
+    assert_eq!(layers.controls.len(), 1);
+    let c = &layers.controls[0];
+    assert_eq!((c.control, c.layers, c.first_height), (1, 4, 0.01));
+    assert!((c.total_height - 0.01 * (1.0 + 1.25 + 1.5625 + 1.953_125)).abs() < 1e-15);
+    let ignored: Vec<_> = report
+        .records
+        .iter()
+        .filter(|r| r.code == DefectCode::BlControlIgnored)
+        .collect();
+    assert_eq!(ignored.len(), 1);
+    assert_eq!(ignored[0].measured["control"], 2);
+    // The mesh files are the tet mesh, as without layers.
+    assert!(dir.path().join("mesh.exo").exists());
+    assert!(!dir.path().join("layers.vtu").exists(), "stage 5 writes it");
+}
+
+#[test]
 fn the_dual_is_written_where_a_format_holds_polyhedra() {
     use mesher_core::{CellChoice, OutputFormat};
     let dir = tempfile::tempdir().unwrap();

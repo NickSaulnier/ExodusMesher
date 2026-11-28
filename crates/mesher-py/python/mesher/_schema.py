@@ -28,6 +28,9 @@ __all__ = [
     "JobConfig",
     "Kernel",
     "KernelChoice",
+    "LayerControl",
+    "LayerPatch",
+    "LayersSummary",
     "Location",
     "MeshSummary",
     "Outcome",
@@ -204,6 +207,8 @@ class DefectCode(str, Enum):
     FEAT_OVERRIDE_IGNORED = "FEAT_OVERRIDE_IGNORED"
     #: A size control took no effect
     SIZE_CONTROL_IGNORED = "SIZE_CONTROL_IGNORED"
+    #: A boundary-layer control took no effect
+    BL_CONTROL_IGNORED = "BL_CONTROL_IGNORED"
     #: Constrained Delaunay could not recover a facet
     MESH_RECOVERY_FAILED = "MESH_RECOVERY_FAILED"
     #: Steiner-point or element budget hit
@@ -472,6 +477,11 @@ class JobConfig:
     kernel: Optional[KernelChoice] = None
     """The volume kernel tried first."""
 
+    layers: Tuple[LayerControl, ...] = ()
+    """Boundary layers per part and per patch (OBJ group): only the faces a
+    control names get layers.
+    """
+
     max_deviation: float = 0.05
     """Largest acceptable fallback deviation, relative to the part's bounding-box diagonal."""
 
@@ -526,6 +536,7 @@ class JobConfig:
             feature_edges=(tuple(tuple(e0) for e0 in v["feature_edges"])) if "feature_edges" in v else (),
             formats=(tuple(OutputFormat(e0) for e0 in v["formats"])) if "formats" in v else (),
             kernel=(KernelChoice(v["kernel"])) if "kernel" in v else None,
+            layers=(tuple(LayerControl._parse(e0) for e0 in v["layers"])) if "layers" in v else (),
             max_deviation=(float(v["max_deviation"])) if "max_deviation" in v else 0.05,
             no_remesh=v.get("no_remesh", None),
             no_repair=v.get("no_repair", False),
@@ -557,6 +568,122 @@ class KernelChoice(str, Enum):
     #: surface tetrahedralized exactly, then rounded to f64, without
     #: refinement; the conforming kernel and stuffing follow if it fails.
     EXACT = "exact"
+
+
+@dataclass(frozen=True)
+class LayerControl:
+    """One boundary-layer control (`[[settings.layers]]` in the project file):
+    prism layers grown from the faces it names into the meshed volume.
+    """
+
+    layers: int
+    """The number of layers (at least 1)."""
+
+    first_height: Optional[float] = None
+    """The first layer's height, in model units. Give this or `y_plus`."""
+
+    group: Optional[str] = None
+    """The OBJ group (patch); absent: every face of the part. Where controls
+    overlap, the last one listed wins.
+    """
+
+    growth: float = 1.2
+    """Each layer's height over the one below it (at least 1)."""
+
+    part: Optional[str] = None
+    """The part, by name or 1-based index; absent: every part."""
+
+    reference_length: Optional[float] = None
+    """The length `reynolds` is based on, in model units, for `y_plus`."""
+
+    reynolds: Optional[float] = None
+    """The flow's Reynolds number over `reference_length`, for `y_plus`."""
+
+    y_plus: Optional[float] = None
+    """A target y+ for the first cell, its height estimated from `reynolds`
+    and `reference_length` (a turbulent flat plate's skin friction).
+    """
+
+    @classmethod
+    def _parse(cls, v: Mapping[str, Any]) -> LayerControl:
+        return cls(
+            layers=v["layers"],
+            first_height=(None if v["first_height"] is None else float(v["first_height"])) if "first_height" in v else None,
+            group=v.get("group", None),
+            growth=(float(v["growth"])) if "growth" in v else 1.2,
+            part=v.get("part", None),
+            reference_length=(None if v["reference_length"] is None else float(v["reference_length"])) if "reference_length" in v else None,
+            reynolds=(None if v["reynolds"] is None else float(v["reynolds"])) if "reynolds" in v else None,
+            y_plus=(None if v["y_plus"] is None else float(v["y_plus"])) if "y_plus" in v else None,
+        )
+
+
+@dataclass(frozen=True)
+class LayerPatch:
+    """What one layer control asks of a part's faces."""
+
+    control: int
+    """The control's place in `layers` (1-based)."""
+
+    faces: int
+    """The faces it covers (where no later control does)."""
+
+    first_height: float
+    """The first layer's height, model units: as given, or from `y_plus`."""
+
+    growth: float
+
+    layers: int
+
+    total_height: float
+    """All the layers' height together, model units."""
+
+    group: Optional[str] = None
+    """Its group; absent: the whole part."""
+
+    skin_friction: Optional[float] = None
+    """The skin-friction coefficient the estimate used, if any."""
+
+    y_plus: Optional[float] = None
+    """The y+ target the height was estimated from, if any."""
+
+    @classmethod
+    def _parse(cls, v: Mapping[str, Any]) -> LayerPatch:
+        return cls(
+            control=v["control"],
+            faces=v["faces"],
+            first_height=float(v["first_height"]),
+            growth=float(v["growth"]),
+            layers=v["layers"],
+            total_height=float(v["total_height"]),
+            group=v.get("group", None),
+            skin_friction=(None if v["skin_friction"] is None else float(v["skin_friction"])) if "skin_friction" in v else None,
+            y_plus=(None if v["y_plus"] is None else float(v["y_plus"])) if "y_plus" in v else None,
+        )
+
+
+@dataclass(frozen=True)
+class LayersSummary:
+    """The boundary layers a part's controls ask for (Milestone 22)."""
+
+    controls: Tuple[LayerPatch, ...]
+    """Each control that covers some of the part's faces, in the order
+    listed.
+    """
+
+    faces: int
+    """Faces with layers, of the part's faces."""
+
+    vertices: int
+    """Their vertices (the columns layers grow along)."""
+
+    @classmethod
+    def _parse(cls, v: Mapping[str, Any]) -> LayersSummary:
+        return cls(
+            controls=tuple(LayerPatch._parse(e0) for e0 in v["controls"]),
+            faces=v["faces"],
+            vertices=v["vertices"],
+        )
 
 
 @dataclass(frozen=True)
@@ -768,6 +895,11 @@ class PartSummary:
     for a wrapped part), present when the part was repaired.
     """
 
+    layers: Optional[LayersSummary] = None
+    """The boundary layers asked of the part's faces, present when a layer
+    control covers some of them.
+    """
+
     mesh: Optional[MeshSummary] = None
     """Present when a volume mesh was attempted."""
 
@@ -787,6 +919,7 @@ class PartSummary:
             vertices=v["vertices"],
             dual=(None if v["dual"] is None else DualSummary._parse(v["dual"])) if "dual" in v else None,
             features=(None if v["features"] is None else FeatureSummary._parse(v["features"])) if "features" in v else None,
+            layers=(None if v["layers"] is None else LayersSummary._parse(v["layers"])) if "layers" in v else None,
             mesh=(None if v["mesh"] is None else MeshSummary._parse(v["mesh"])) if "mesh" in v else None,
             repair=(None if v["repair"] is None else RepairSummary._parse(v["repair"])) if "repair" in v else None,
         )

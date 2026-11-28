@@ -313,6 +313,11 @@
           "const": "SIZE_CONTROL_IGNORED"
         },
         {
+          "description": "A boundary-layer control took no effect",
+          "type": "string",
+          "const": "BL_CONTROL_IGNORED"
+        },
+        {
           "description": "Constrained Delaunay could not recover a facet",
           "type": "string",
           "const": "MESH_RECOVERY_FAILED"
@@ -720,6 +725,13 @@
           "description": "The volume kernel tried first.",
           "$ref": "#/$defs/KernelChoice"
         },
+        "layers": {
+          "description": "Boundary layers per part and per patch (OBJ group): only the faces a\ncontrol names get layers.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LayerControl"
+          }
+        },
         "max_deviation": {
           "description": "Largest acceptable fallback deviation, relative to the part's bounding-box diagonal.",
           "type": "number",
@@ -816,6 +828,172 @@
           "type": "string",
           "const": "exact"
         }
+      ]
+    },
+    "LayerControl": {
+      "description": "One boundary-layer control (`[[settings.layers]]` in the project file):\nprism layers grown from the faces it names into the meshed volume.",
+      "type": "object",
+      "properties": {
+        "first_height": {
+          "description": "The first layer's height, in model units. Give this or `y_plus`.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "group": {
+          "description": "The OBJ group (patch); absent: every face of the part. Where controls\noverlap, the last one listed wins.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "growth": {
+          "description": "Each layer's height over the one below it (at least 1).",
+          "type": "number",
+          "format": "double",
+          "default": 1.2
+        },
+        "layers": {
+          "description": "The number of layers (at least 1).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "part": {
+          "description": "The part, by name or 1-based index; absent: every part.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reference_length": {
+          "description": "The length `reynolds` is based on, in model units, for `y_plus`.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "reynolds": {
+          "description": "The flow's Reynolds number over `reference_length`, for `y_plus`.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "y_plus": {
+          "description": "A target y+ for the first cell, its height estimated from `reynolds`\nand `reference_length` (a turbulent flat plate's skin friction).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "layers"
+      ]
+    },
+    "LayerPatch": {
+      "description": "What one layer control asks of a part's faces.",
+      "type": "object",
+      "properties": {
+        "control": {
+          "description": "The control's place in `layers` (1-based).",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "faces": {
+          "description": "The faces it covers (where no later control does).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "first_height": {
+          "description": "The first layer's height, model units: as given, or from `y_plus`.",
+          "type": "number",
+          "format": "double"
+        },
+        "group": {
+          "description": "Its group; absent: the whole part.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "growth": {
+          "type": "number",
+          "format": "double"
+        },
+        "layers": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "skin_friction": {
+          "description": "The skin-friction coefficient the estimate used, if any.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "total_height": {
+          "description": "All the layers' height together, model units.",
+          "type": "number",
+          "format": "double"
+        },
+        "y_plus": {
+          "description": "The y+ target the height was estimated from, if any.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "required": [
+        "control",
+        "faces",
+        "layers",
+        "growth",
+        "first_height",
+        "total_height"
+      ]
+    },
+    "LayersSummary": {
+      "description": "The boundary layers a part's controls ask for (Milestone 22).",
+      "type": "object",
+      "properties": {
+        "controls": {
+          "description": "Each control that covers some of the part's faces, in the order\nlisted.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LayerPatch"
+          }
+        },
+        "faces": {
+          "description": "Faces with layers, of the part's faces.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "vertices": {
+          "description": "Their vertices (the columns layers grow along).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "faces",
+        "vertices",
+        "controls"
       ]
     },
     "Location": {
@@ -1111,6 +1289,17 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "layers": {
+          "description": "The boundary layers asked of the part's faces, present when a layer\ncontrol covers some of them.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LayersSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "mesh": {
           "description": "Present when a volume mesh was attempted.",

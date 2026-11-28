@@ -154,7 +154,7 @@ print(report.exit_code)
 
 ## Types
 
-`mesher` exports every report type: `Report`, `PartSummary`, `MeshSummary`, `DualSummary`, `RepairSummary`, `FeatureSummary`, `Record`, `Location`, `Remedy`, `Attempt`, `Summary`, `CodeCount`, `JobConfig`, `SizeControl`, `InputInfo`, `InputStats`, `ToolInfo`, `WorstCell`, and the enums `DefectCode`, `Severity`, `Stage`, `Action`, `Outcome`, `Kernel`, `KernelChoice`, `CellChoice`, `OutputFormat`, `PartSource`, `AttemptOutcome`, `QualityMeasure` and `Setting`. The package ships type information (`py.typed`).
+`mesher` exports every report type: `Report`, `PartSummary`, `MeshSummary`, `DualSummary`, `RepairSummary`, `FeatureSummary`, `LayersSummary`, `LayerPatch`, `Record`, `Location`, `Remedy`, `Attempt`, `Summary`, `CodeCount`, `JobConfig`, `SizeControl`, `LayerControl`, `InputInfo`, `InputStats`, `ToolInfo`, `WorstCell`, and the enums `DefectCode`, `Severity`, `Stage`, `Action`, `Outcome`, `Kernel`, `KernelChoice`, `CellChoice`, `OutputFormat`, `PartSource`, `AttemptOutcome`, `QualityMeasure` and `Setting`. The package ships type information (`py.typed`).
 
 The types are generated from the schema by a Rust test, which CI runs: after changing report types, `UPDATE_SCHEMA=1 cargo test -p mesher-core --test schema`, then `UPDATE_REPORT_MODULE=1 cargo test -p mesher-py --test report_module` (it writes `crates/mesher-py/python/mesher/_schema.py`).
 

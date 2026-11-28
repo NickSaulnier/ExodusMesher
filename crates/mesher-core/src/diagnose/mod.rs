@@ -146,6 +146,7 @@ impl Diagnosis {
                 mesh: None,
                 dual: None,
                 features: None,
+                layers: None,
             })
             .collect()
     }

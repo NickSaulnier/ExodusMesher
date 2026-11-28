@@ -105,6 +105,7 @@ defect_codes! {
     QualSuspectScale = "QUAL_SUSPECT_SCALE", Info, "Bounding box suggests wrong units";
     FeatOverrideIgnored = "FEAT_OVERRIDE_IGNORED", Warning, "A feature or smooth edge override took no effect";
     SizeControlIgnored = "SIZE_CONTROL_IGNORED", Warning, "A size control took no effect";
+    BlControlIgnored = "BL_CONTROL_IGNORED", Warning, "A boundary-layer control took no effect";
     MeshRecoveryFailed = "MESH_RECOVERY_FAILED", Error, "Constrained Delaunay could not recover a facet";
     MeshBudgetExceeded = "MESH_BUDGET_EXCEEDED", Error, "Steiner-point or element budget hit";
     GeoCapacityExceeded = "GEO_CAPACITY_EXCEEDED", Fatal, "Part too large for 32-bit vertex and face indices";
@@ -611,6 +612,10 @@ pub struct JobConfig {
     /// `element_size` there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sizes: Vec<SizeControl>,
+    /// Boundary layers per part and per patch (OBJ group): only the faces a
+    /// control names get layers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<LayerControl>,
     /// The mesh files written: by default Exodus II, Gmsh and VTU.
     #[serde(
         default = "OutputFormat::defaults",
@@ -744,6 +749,47 @@ pub struct SizeControl {
     pub element_size: f64,
 }
 
+/// One boundary-layer control (`[[settings.layers]]` in the project file):
+/// prism layers grown from the faces it names into the meshed volume.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LayerControl {
+    /// The part, by name or 1-based index; absent: every part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// The OBJ group (patch); absent: every face of the part. Where controls
+    /// overlap, the last one listed wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// The number of layers (at least 1).
+    pub layers: u32,
+    /// Each layer's height over the one below it (at least 1).
+    #[serde(default = "LayerControl::default_growth")]
+    pub growth: f64,
+    /// The first layer's height, in model units. Give this or `y_plus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_height: Option<f64>,
+    /// A target y+ for the first cell, its height estimated from `reynolds`
+    /// and `reference_length` (a turbulent flat plate's skin friction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_plus: Option<f64>,
+    /// The flow's Reynolds number over `reference_length`, for `y_plus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reynolds: Option<f64>,
+    /// The length `reynolds` is based on, in model units, for `y_plus`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_length: Option<f64>,
+}
+
+impl LayerControl {
+    /// The growth ratio when none is given.
+    pub const DEFAULT_GROWTH: f64 = 1.2;
+
+    fn default_growth() -> f64 {
+        Self::DEFAULT_GROWTH
+    }
+}
+
 /// The volume kernel tried first; the rest of the fallback ladder follows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -781,6 +827,7 @@ impl Default for JobConfig {
             feature_edges: Vec::new(),
             smooth_edges: Vec::new(),
             sizes: Vec::new(),
+            layers: Vec::new(),
             formats: OutputFormat::defaults(),
             cells: CellChoice::Tet,
         }
@@ -908,6 +955,46 @@ pub struct PartSummary {
     /// for a wrapped part), present when the part was repaired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<FeatureSummary>,
+    /// The boundary layers asked of the part's faces, present when a layer
+    /// control covers some of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<LayersSummary>,
+}
+
+/// The boundary layers a part's controls ask for (Milestone 22).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LayersSummary {
+    /// Faces with layers, of the part's faces.
+    pub faces: u64,
+    /// Their vertices (the columns layers grow along).
+    pub vertices: u64,
+    /// Each control that covers some of the part's faces, in the order
+    /// listed.
+    pub controls: Vec<LayerPatch>,
+}
+
+/// What one layer control asks of a part's faces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LayerPatch {
+    /// The control's place in `layers` (1-based).
+    pub control: u32,
+    /// Its group; absent: the whole part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// The faces it covers (where no later control does).
+    pub faces: u64,
+    pub layers: u32,
+    pub growth: f64,
+    /// The first layer's height, model units: as given, or from `y_plus`.
+    pub first_height: f64,
+    /// All the layers' height together, model units.
+    pub total_height: f64,
+    /// The y+ target the height was estimated from, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_plus: Option<f64>,
+    /// The skin-friction coefficient the estimate used, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skin_friction: Option<f64>,
 }
 
 /// The feature lines of a part's surface: edges where it turns by more than

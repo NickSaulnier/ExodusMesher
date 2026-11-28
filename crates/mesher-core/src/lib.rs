@@ -5,6 +5,7 @@ pub mod diagnose;
 pub mod dual;
 pub mod exit;
 pub mod features;
+pub mod layers;
 pub mod mesh;
 pub mod model;
 pub mod overlay;
@@ -23,7 +24,7 @@ pub use exit::ExitStatus;
 pub use mesher_tet::prof;
 pub use report::{
     Action, Attempt, AttemptOutcome, CellChoice, DefectCode, InputInfo, InputStats, JobConfig,
-    Kernel, KernelChoice, Location, MeshSummary, Outcome, OutputFormat, PartSource, PartSummary,
-    QualityMeasure, Record, RecordLog, RepairSummary, Report, Severity, SizeControl, Stage,
-    Summary, WorstCell,
+    Kernel, KernelChoice, LayerControl, Location, MeshSummary, Outcome, OutputFormat, PartSource,
+    PartSummary, QualityMeasure, Record, RecordLog, RepairSummary, Report, Severity, SizeControl,
+    Stage, Summary, WorstCell,
 };

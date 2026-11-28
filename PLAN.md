@@ -200,6 +200,7 @@ Every finding is a structured record with a stable code, a severity, a location 
 | `QUAL_SUSPECT_SCALE` | Bounding box suggests wrong units | Info; tolerances are relative |
 | `FEAT_OVERRIDE_IGNORED` | A feature or smooth edge override took no effect (no such edge on a selected part, or a group boundary to smooth; Milestone 18) | Warning: the override is ignored |
 | `SIZE_CONTROL_IGNORED` | A size control took no effect (no such part, a group with no faces there, a patch size above its part's, or neither a part nor a group; Milestone 18) | Warning: the control is ignored |
+| `BL_CONTROL_IGNORED` | A boundary-layer control took no effect (values out of range, no such part, a group with no faces there, neither a part nor a group, or covered everywhere by later controls; Milestone 22) | Warning: the control is ignored |
 | `MESH_RECOVERY_FAILED` | Constrained Delaunay could not recover a facet | Error, triggers fallback (stuffing, then the wrap of repair rung 3, Milestone 17) |
 | `MESH_BUDGET_EXCEEDED` | Steiner-point or element budget hit | Error, triggers fallback |
 | `GEO_CAPACITY_EXCEEDED` | Part too large for 32-bit vertex and face indices | Fatal |
@@ -342,6 +343,11 @@ Build the reporting spine before any meshing, so every later feature lands with 
     - Exit: a Python script meshes the synthetic suite and reproduces the CLI's reports byte for byte; wheels build in CI on Linux and Windows.
 21. **Experimental polyhedral dual.** A vertex-centred dual of the tet mesh, `mesher-fvm` on polyhedral cells.
     - Exit: a controlled tet-against-dual comparison on the same geometries and solver (error per degree of freedom, iterations to converge).
+22. **Advancing-layer baseline.** Prism layers grown from wall patches along smoothed normals, compressed in concave corners and narrow gaps, every reduction a located record.
+    - Exit: on the concave-corner, narrow-gap and U-shape cases, every wall vertex has its full layers or a located reduction record; no prism inverted and no layer top crossing the surface or another layer, by exact predicates.
+23. **Prisms joined to the core.** The layer top as the tet core's surface, `WEDGE6` blocks in every format that has them, boundary-layer quality in the gate.
+    - Exit (and the phase's): full layers or reported reductions on the concave-corner and narrow-gap cases, conformal joins, and on a public aircraft model a solver-reported wall y+ within the requested target.
+24. **Research track: fast guaranteed-valid layers.** The mapping-based method made fast, with Milestone 22's layers as the initial guess.
 
 ## Phases and task breakdown
 
@@ -1458,6 +1464,59 @@ Proposed choices, for the stages that need them:
   - *The user's*: a dual `mesh.exo` (`NFACED`) from `target/dual_check/` in ParaView (passed, below); in the user's solver, and the comparison there, skipped by decision (Nov 28, 2026, the user: no access to that solver on this system).
   - *ParaView* (Nov 28, 2026, the user's report): ParaView 6.2's default *IOSS Reader* fails on a dual `mesh.exo` (`vtkIOSSReader returned failure for request`, no message). Its IOSS library has no polyhedral element types (no `nsided` or `nfaced` anywhere in it), while the legacy Exodus library and reader it ships handle both, and the legacy *Exodus II Reader* opens every sample: the cells (`VTK_POLYHEDRON`), the face block, and the node sets with their patches. Two of its limits, neither in our file: side sets come out empty (the Exodus library's `ex_get_side_set_node_list` supports only the standard element shapes, so a side set on an `NFACED` block has no node list), and each shared face is passed as stored, so the cells it does not belong to as owner (3,123 of the cube dual's 6,497) have inward faces. Our layout, each shared face once and both elements listing its id, is the Exodus library's own (`testwt-nfaced.c` in SEACAS), which stores no orientation per element. `mesh.vtu` reads correctly (every cell's volume by its faces positive, the total the cube's). ParaView's *Cell Size* filter overstates the duals' volume in both files (1.2515 for the unit cube): it tetrahedralizes each cell's points, which overlaps on non-convex cells. ParaView 6.2 no longer registers the legacy reader for any extension (its `ReaderFactory` hint is commented out), so File > Open always uses IOSS; it is created in the Python shell (`ExodusIIReader(FileName=[...])`, node sets on). Documented in `docs/report.md` > Other outputs and the README. The user's ParaView check passed that way (Nov 28, 2026).
 - [x] Exit criterion: a controlled tet-versus-dual comparison on the same geometries and solver (`mesher-fvm`, and the user's on a subset): error per degree of freedom and iterations to converge, recorded here; duals pass `checkMesh` in CI, and a dual `mesh.exo` (`NFACED`) loads in the user's solver. Met Nov 28, 2026, without the user's solver by decision (the user has no access to it on this system): the comparison in `mesher-fvm` (stage 6), duals through `checkMesh` in CI (stage 4, skewness failures allowed only where the gate warns since stage 7), and a dual `mesh.exo` read by ParaView's legacy Exodus II reader (stage 7). Loading in the user's solver and the comparison there are unverified. **Milestone 21 is done.**
+
+### Phase 9: Boundary layers
+
+This is Phase 3 of [ROADMAP.md](ROADMAP.md), moved here when it started on Nov 28, 2026.
+
+**Goal.** Prism layers that resolve viscous walls automatically and stay valid in concave corners and narrow gaps, where most meshers give up or silently thin the layers.
+
+**Phase exit.** Full layers, or explicitly reported reductions, on concave-corner and narrow-gap test cases; on a public aircraft model, solver-reported wall y+ within the requested target.
+
+Open before the phase can close: the public aircraft model (NASA CRM, DLR-F6 or another, its licence checked first, as OBJ), and which solver reports y+ (the user's is not available on this system, so OpenFOAM in Docker, as `checkMesh` already runs; SU2 the alternative). Both are Milestone 23's.
+
+Clean-room: advancing layers from the published descriptions (Löhner's advancing-front and layer papers; Garimella and Shephard's boundary-layer meshing; the "air mesh" idea from Ye and Chen's group, as the roadmap names it); no mesher's layer code read.
+
+**Milestone 22: Advancing-layer baseline.** Planned Nov 28, 2026.
+
+Where it starts (Nov 28, 2026):
+
+- *The domain.* A part's mesh fills the solid its closed surface encloses; a fluid domain is modelled as a part whose surface is the outer boundary (a far-field box, a duct) with the bodies as inner shells facing into it (the hollow-cube case). Layers grow from wall faces into the meshed volume, along the surface's inward normals, whichever shell they are on.
+- *The surface layers grow from.* After repair, each part has a closed, oriented triangle surface (`RepairedPart`); the volume pipeline (`volume::mesh_part`) then meshes either it or a remeshed copy (the remesh ladder) with the conformal kernel, falling back to stuffing and the wrap. Every conformal kernel may split boundary faces (Steiner points, `MeshSummary::steiner_points`), which matters for Milestone 23's join, not for this milestone.
+- *What exists to build on.* Feature edges and corners (`mesher_tet::remesh::features`: dihedral angle and group boundaries, `feature_angle`); patches as OBJ groups through every kernel (Milestone 18); per-part and per-patch settings with records for unused ones (`[[settings.sizes]]`, `SIZE_CONTROL_IGNORED`) as the model for layer controls; a BVH with ray casts, nearest points and overlap queries (`mesher_geom::bvh`, its rays already the sizing field's thickness measure in `mesher_tet::sizing`) and exact triangle intersection tests (`mesher_geom::intersect`); exact orientation for validity (`robust`); the polyhedral face view (`FaceMesh`, Milestone 21) and VTU writer.
+- *What does not.* No prism cell anywhere (`VolumeMesh` is tets only; VTU, Exodus, Gmsh, OpenFOAM and Fluent all have a prism type, and Milestone 23 adds it); no vertex normals or offsetting.
+
+Staged plan (proposed; decided stage by stage):
+
+1. *Layer controls.* `[[settings.layers]]` in project files, by part or patch, as size controls are: `layers` (count), `growth` (ratio), and the first cell's height as `first_height` (model units) or from a target `y_plus` with the flow's Reynolds number and reference length (a flat-plate skin-friction estimate, recorded with the height it gives); a patch without a control gets no layers. Controls that match nothing or cannot be met are records, as `SIZE_CONTROL_IGNORED` is. A `layers` summary per part in the report (wall faces, layers asked, full and reduced columns, heights). Schema, `_schema.py`, `docs/report.md`, the CLI and Python.
+2. *Marching normals.* For each wall vertex, a direction into the volume that sees every wall face around it (positive against each face's normal: the visibility condition), from angle-weighted face normals, smoothed over a few passes and corrected back into the visible cone; where no direction sees them all (a sharp concave or convex corner) the vertex is a corner for stage 3. Tests on the clean shapes and a convex and a concave edge.
+3. *Heights and compression.* Each column's total height from the controls, reduced where it does not fit: the distance along the normal to the surface or to another part of the front (rays on the BVH, as the thickness rays; a narrow gap gets less than half its width a side), and where neighbouring normals converge (concave regions) so that a layer's faces would shrink past a limit. Heights smoothed between neighbours so they change gradually; every reduction a located record (proposed `BL_LAYERS_REDUCED`: the vertex, layers or height asked and given, why). Several normals at convex corners and edges (a fan of columns) are tried here too, or deferred to Milestone 23 if they complicate the join.
+4. *Advancing and collisions.* The layers built one at a time, each a prism per wall face over the column points; each prism checked valid (its three tets in a fixed split positive by exact orientation), and each new layer's top checked against the surface and the rest of the front for crossings (the BVH and exact triangle tests); a thin shell of tets ahead of the front (the "air mesh") turns a collision into an inverted element that the advance refuses. Where a layer cannot be added, its columns stop there (proposed `BL_COLLISION`, located), never a silent thinning.
+5. *Output and cases.* Until Milestone 23 joins the core, the layers are reported and written for inspection only (`layers.vtu`, prisms as `VTK_WEDGE`, with columns' layer counts as cell data), the volume mesh files unchanged. Synthetic cases: a concave corner (an L-shaped duct), a narrow gap (two plates close together in a box), a U-shape, and the clean shapes; `cargo run --release -p mesher-tet --example layers -- <obj files>`.
+6. *Checks:* the exit criterion; the report reference and README.
+
+Proposed choices, for the stages that need them:
+- *Layer heights are physical.* The rule that tolerances are relative to the diagonal applies to tolerances, not to what the user asks for: a first-cell height is a length in model units, and a y+ target needs the flow's scale. Alternatively, heights relative to the element size.
+- *Prisms, not tets, in the layers*, because finite-volume solvers resolve walls with them; a layer of tets (each prism split in three) is what Milestone 23 falls back to where a format or join needs it.
+- *No layer is ever thinned silently*: a column shorter than asked is always a record, at its vertex.
+
+Decided Nov 28, 2026 (the user), as proposed: heights in model units (`first_height`) or from a `y_plus` target with the flow's Reynolds number and reference length; layers only on the parts and patches a `[[settings.layers]]` entry names (a part-level entry covers all its faces); until Milestone 23, a run with layer settings writes the report's layer records and summary and `layers.vtu`, the volume mesh files unchanged.
+
+- [x] Stage 1, layer controls (Nov 28, 2026)
+  - *Controls* (`JobConfig::layers`, `[[settings.layers]]` in project files, like size controls; `mesher_core::layers`): each `LayerControl` has `layers` (1 to `MAX_LAYERS`, 200), `growth` (at least 1, default 1.2), the first height as `first_height` (model units) or `y_plus` with `reynolds` and `reference_length` (model units), and a `part` (name or 1-based index) and/or a `group`. Layers go only on the faces a control names (a part's control all its faces, a group's control that group's faces in the named part or every part), the last listed winning where they overlap (`face_controls`: the control each face takes). The y+ estimate is a turbulent flat plate's: `Cf = (2 log10 Re - 0.65)^-2.3` (Schlichting), height `y+ L / (Re sqrt(Cf / 2))` (`skin_friction`, `first_height_for_y_plus`; Re 10^6, L 1, y+ 1 gives 2.31e-5). `total_height` sums the geometric series.
+  - *Checks*: project files refuse a control whose values cannot be used (`layers::invalid`: no or two heights, a y+ without its flow, a Reynolds number too small for the formula, `layers` or `growth` out of range); a job sent as JSON (Python's `run_job`) is checked in the pipeline instead: `BL_CONTROL_IGNORED` (new; warning, stage `sizing`, from `mesh_parts` beside the size controls' records, with `control`, `layers`, `part`, `group` and `reason`) for values out of range, no selected part of that name, no face of the group there, neither a part nor a group, or later controls covering every face it names.
+  - *Summary*: `PartSummary::layers` (`LayersSummary`: `faces` with layers, their `vertices`, and per control covering some, `LayerPatch`: `control`, `group`, `faces`, `layers`, `growth`, `first_height`, `total_height`, `y_plus`, `skin_friction`), from the part's final repaired surface (for a wrapped part the wrap, whose faces keep no groups, so only part controls reach it). Nothing is built yet; the mesh files are unchanged.
+  - *Tests*: `layers::tests` (heights, the estimate, every invalid value), the project test (parsing, the default growth, the round trip, five bad entries), `tests/synthetic/tests/layers.rs` (only named faces get layers, the last control winning; a group control in every part; a y+ target; each kind of ignored control, and the pipeline recording them while meshing as before), `layer_controls_are_summarized_and_unused_ones_recorded` (the worker), and `smoke.py` (a project with a y+ control, the typed summary). Schema, `_schema.py`, `report.py`'s imports, `docs/report.md` (the setting, the code, the summary) and `docs/python.md` updated.
+- [ ] Stage 2, marching normals
+- [ ] Stage 3, heights and compression
+- [ ] Stage 4, advancing and collisions
+- [ ] Stage 5, output and cases
+- [ ] Stage 6, checks
+- [ ] Exit criterion: on the concave-corner, narrow-gap and U-shape cases, every wall vertex has its full layers or a located reduction record; no prism inverted and no layer top crossing the surface or another layer, by exact predicates
+
+**Milestone 23: Prisms joined to the core.** Outline, as in `ROADMAP.md`: `WEDGE6` blocks in Exodus, Gmsh, VTU, OpenFOAM and Fluent, side sets on the walls and the layer top; the layer top as the tet core's surface, with the core's boundary splits carried down the prism columns so the join stays conformal; boundary-layer quality (non-orthogonality at the layer top, the volume jump into the core, proposed `BL_INVERTED_PRISM`). Exit, the phase's.
+
+**Milestone 24: Research track: fast guaranteed-valid layers.** Outline, as in `ROADMAP.md`.
 
 ## Risks and open questions
 

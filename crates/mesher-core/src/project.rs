@@ -82,6 +82,17 @@ impl Project {
                 "every `sizes` entry's `element_size` must be positive".to_owned(),
             ));
         }
+        if let Some((i, why)) = s
+            .layers
+            .iter()
+            .enumerate()
+            .find_map(|(i, c)| crate::layers::invalid(c).map(|w| (i, w)))
+        {
+            return Err(ProjectError::Invalid(format!(
+                "`layers` entry {}: {why}",
+                i + 1
+            )));
+        }
         if s.formats.is_empty() {
             return Err(ProjectError::Invalid(
                 "`formats` must name at least one format".to_owned(),
@@ -226,7 +237,28 @@ mod tests {
         .unwrap();
         assert_eq!(p.settings.cells, crate::report::CellChoice::Dual);
         assert!(p.to_toml(Path::new("")).contains("cells = \"dual\""));
+        // Layers: the growth ratio defaults; a y+ target needs its flow.
+        let p = Project::from_toml(
+            "input = \"m.obj\"\noutput = \"o\"\n[[settings.layers]]\npart = \"body\"\nlayers = 5\nfirst_height = 0.001\n[[settings.layers]]\ngroup = \"wing\"\nlayers = 20\ngrowth = 1.1\ny_plus = 1.0\nreynolds = 3e6\nreference_length = 0.5\n",
+            Path::new(""),
+        )
+        .unwrap();
+        assert_eq!(p.settings.layers.len(), 2);
+        assert_eq!(
+            p.settings.layers[0].growth,
+            crate::report::LayerControl::DEFAULT_GROWTH
+        );
+        assert_eq!(p.settings.layers[1].y_plus, Some(1.0));
+        let text = p.to_toml(Path::new(""));
+        assert!(text.contains("[[settings.layers]]"), "{text}");
+        assert_eq!(Project::from_toml(&text, Path::new("")).unwrap(), p);
+        assert!(!default.to_toml(Path::new("")).contains("layers"));
         for bad in [
+            "input = \"m.obj\"\noutput = \"o\"\n[[settings.layers]]\npart = \"a\"\nlayers = 0\nfirst_height = 0.1\n",
+            "input = \"m.obj\"\noutput = \"o\"\n[[settings.layers]]\npart = \"a\"\nlayers = 3\n",
+            "input = \"m.obj\"\noutput = \"o\"\n[[settings.layers]]\npart = \"a\"\nlayers = 3\ny_plus = 1.0\n",
+            "input = \"m.obj\"\noutput = \"o\"\n[[settings.layers]]\npart = \"a\"\nlayers = 3\nfirst_height = 0.1\ngrowth = 0.8\n",
+            "input = \"m.obj\"\noutput = \"o\"\n[[settings.layers]]\npart = \"a\"\nlayers = 3\nheight = 0.1\n",
             "input = \"m.obj\"\n",
             "input = \"m.obj\"\noutput = \"o\"\n[settings]\ncells = \"hex\"\n",
             "input = \"m.obj\"\noutput = \"o\"\nunknown = 1\n",

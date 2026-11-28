@@ -166,6 +166,18 @@ def typed(out, cube, run):
     assert from_project.config.element_size == 0.2
     assert from_project.path == out / "project_out" / "report.json", from_project.path
     assert from_project.parts[0].mesh.tets == opts.parts[0].mesh.tets
+    # Boundary-layer controls (Milestone 22): summarized per part.
+    layered = out / "layers.toml"
+    layered.write_text(
+        f"input = '{cube}'\noutput = 'layers_out'\n\n[settings]\nelement_size = 0.2\n\n"
+        "[[settings.layers]]\npart = '1'\nlayers = 3\ny_plus = 1.0\nreynolds = 1e6\nreference_length = 1.0\n"
+    )
+    with_layers = mesher.run_project(layered, timeout=600)
+    summary = with_layers.parts[0].layers
+    assert isinstance(summary, mesher.LayersSummary), summary
+    assert summary.faces == with_layers.parts[0].triangles, summary
+    assert isinstance(with_layers.config.layers[0], mesher.LayerControl)
+    assert 2e-5 < summary.controls[0].first_height < 3e-5, summary
     broken = mesher.run_project(out / "broken.toml")
     assert list(broken.records_by_code) == [mesher.DefectCode.PARSE_PROJECT_INVALID]
     record = broken.records_by_code[mesher.DefectCode.PARSE_PROJECT_INVALID][0]

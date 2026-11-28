@@ -198,6 +198,8 @@ Milestones 18 to 21 moved to `PLAN.md` (Phase 8) when Milestone 18 started on No
 
 ## Phase 3 · Boundary layers
 
+Milestones 22 to 24 moved to `PLAN.md` (Phase 9) when the phase started on Nov 28, 2026; the descriptions here stay as the outline.
+
 **Goal.** Prism layers that resolve viscous walls automatically and stay valid in concave corners and narrow gaps, where most meshers give up or silently thin the layers.
 
 **Phase exit criteria.** Full layers, or explicitly reported reductions, on concave-corner and narrow-gap test cases; on a public aircraft model, solver-reported wall y+ within the requested target.

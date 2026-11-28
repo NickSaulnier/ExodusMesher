@@ -165,6 +165,7 @@ fn process(
         if let Some(p) = report.parts.get_mut(r.part) {
             p.repair = Some(r.summary);
             p.features = Some(f.summary(&r.points));
+            p.layers = mesher_core::layers::part_layers(model, r, &job.config);
         }
     }
     if !repaired.is_empty() {

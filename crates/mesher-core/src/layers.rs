@@ -1,0 +1,338 @@
+//! Boundary-layer controls per part and per patch (Milestone 22, stage 1):
+//! `JobConfig::layers`.
+//!
+//! Layers grow only on the faces a control names: a control naming a part
+//! and no group covers all that part's faces; one naming a group covers that
+//! group's faces, in the named part or in every part. Where controls
+//! overlap, the last one listed wins. Each asks for `layers` prisms of
+//! growing height (`growth` each over the one below), the first of
+//! `first_height` model units or of the height a `y_plus` target gives at
+//! the flow's Reynolds number (a turbulent flat plate's skin friction,
+//! Schlichting's formula). A control that cannot be used (its values out of
+//! range), matches no selected part, names a group with no faces there,
+//! names neither a part nor a group, or is covered everywhere by later ones
+//! is a `BL_CONTROL_IGNORED` warning.
+
+use std::collections::BTreeSet;
+
+use crate::features::face_groups;
+use crate::model::SurfaceModel;
+use crate::repair::RepairedPart;
+use crate::report::{
+    DefectCode, JobConfig, LayerControl, LayerPatch, LayersSummary, Record, RecordLog, Stage,
+};
+
+/// The most layers a control may ask for.
+pub const MAX_LAYERS: u32 = 200;
+
+/// The skin-friction coefficient of a turbulent flat plate at Reynolds
+/// number `reynolds` (Schlichting: `(2 log10 Re - 0.65)^-2.3`, for Reynolds
+/// numbers up to about 10^9); `None` where the formula does not apply
+/// (`2 log10 Re` at most 0.65, or not finite).
+#[must_use]
+pub fn skin_friction(reynolds: f64) -> Option<f64> {
+    if !(reynolds.is_finite() && reynolds > 0.0) {
+        return None;
+    }
+    let base = 2.0 * libm::log10(reynolds) - 0.65;
+    if base.is_nan() || base <= 0.0 {
+        return None;
+    }
+    let cf = libm::pow(base, -2.3);
+    cf.is_finite().then_some(cf)
+}
+
+/// The first cell's height for a y+ target: `y+ L / (Re sqrt(Cf / 2))`, the
+/// wall distance at which `y+` is reached when the friction velocity is
+/// `U sqrt(Cf / 2)` and the kinematic viscosity `U L / Re`. With the
+/// skin-friction coefficient used.
+#[must_use]
+pub fn first_height_for_y_plus(y_plus: f64, reynolds: f64, length: f64) -> Option<(f64, f64)> {
+    let cf = skin_friction(reynolds)?;
+    let h = y_plus * length / (reynolds * libm::sqrt(cf / 2.0));
+    (h.is_finite() && h > 0.0).then_some((h, cf))
+}
+
+/// The height of `layers` layers together, the first `first` and each
+/// `growth` times the one below.
+#[must_use]
+pub fn total_height(first: f64, growth: f64, layers: u32) -> f64 {
+    if growth == 1.0 {
+        first * f64::from(layers)
+    } else {
+        first * (libm::pow(growth, f64::from(layers)) - 1.0) / (growth - 1.0)
+    }
+}
+
+/// Why a control's values cannot be used, if they cannot.
+#[must_use]
+pub fn invalid(c: &LayerControl) -> Option<&'static str> {
+    let positive = |v: Option<f64>| v.is_some_and(|x| x > 0.0 && x.is_finite());
+    if c.layers == 0 {
+        return Some("`layers` must be at least 1");
+    }
+    if c.layers > MAX_LAYERS {
+        return Some("`layers` must be at most 200");
+    }
+    if !(c.growth >= 1.0 && c.growth.is_finite()) {
+        return Some("`growth` must be at least 1");
+    }
+    match (c.first_height, c.y_plus) {
+        (Some(_), Some(_)) => Some("give `first_height` or `y_plus`, not both"),
+        (None, None) => Some("give `first_height` or `y_plus`"),
+        (Some(_), None) if !positive(c.first_height) => Some("`first_height` must be positive"),
+        (Some(_), None) => None,
+        (None, Some(_)) if !positive(c.y_plus) => Some("`y_plus` must be positive"),
+        (None, Some(_)) if !positive(c.reynolds) || !positive(c.reference_length) => {
+            Some("`y_plus` needs a positive `reynolds` and `reference_length`")
+        }
+        (None, Some(y)) => {
+            let (Some(re), Some(l)) = (c.reynolds, c.reference_length) else {
+                return Some("`y_plus` needs a positive `reynolds` and `reference_length`");
+            };
+            if first_height_for_y_plus(y, re, l).is_none() {
+                Some("`reynolds` is too small for the skin-friction estimate")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// A usable control's first height and, for a y+ target, the skin-friction
+/// coefficient it was estimated with.
+#[must_use]
+pub fn first_height(c: &LayerControl) -> Option<(f64, Option<f64>)> {
+    if invalid(c).is_some() {
+        return None;
+    }
+    match (c.first_height, c.y_plus, c.reynolds, c.reference_length) {
+        (Some(h), _, _, _) => Some((h, None)),
+        (None, Some(y), Some(re), Some(l)) => {
+            first_height_for_y_plus(y, re, l).map(|(h, cf)| (h, Some(cf)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a control's part matches `r` (by name or 1-based index).
+fn names(c: &LayerControl, r: &RepairedPart) -> bool {
+    c.part
+        .as_deref()
+        .is_none_or(|p| p == r.name || p.parse::<usize>().is_ok_and(|i| i == r.part + 1))
+}
+
+/// The control (its place in `config.layers`) each face of `r` takes: the
+/// last usable one listed that names it; `None` for a face without layers.
+#[must_use]
+pub fn face_controls(
+    model: &SurfaceModel,
+    r: &RepairedPart,
+    config: &JobConfig,
+) -> Vec<Option<usize>> {
+    let mut out = vec![None; r.faces.len()];
+    if config.layers.is_empty() {
+        return out;
+    }
+    let groups = config
+        .layers
+        .iter()
+        .any(|c| c.group.is_some())
+        .then(|| face_groups(model, r));
+    for (i, c) in config.layers.iter().enumerate() {
+        if invalid(c).is_some() || !names(c, r) || (c.part.is_none() && c.group.is_none()) {
+            continue;
+        }
+        match (c.group.as_deref(), &groups) {
+            (None, _) => out.iter_mut().for_each(|f| *f = Some(i)),
+            (Some(g), Some(groups)) => {
+                if let Some(id) = model.groups.iter().position(|n| n == g) {
+                    for (f, &fg) in out.iter_mut().zip(groups) {
+                        if fg == id as u32 {
+                            *f = Some(i);
+                        }
+                    }
+                }
+            }
+            (Some(_), None) => {}
+        }
+    }
+    out
+}
+
+/// The layers `r`'s controls ask for; `None` when no control covers any of
+/// its faces.
+#[must_use]
+pub fn part_layers(
+    model: &SurfaceModel,
+    r: &RepairedPart,
+    config: &JobConfig,
+) -> Option<LayersSummary> {
+    let controls = face_controls(model, r, config);
+    let mut faces_of = vec![0u64; config.layers.len()];
+    let mut vertices = BTreeSet::new();
+    for (f, c) in r.faces.iter().zip(&controls) {
+        if let Some(i) = *c {
+            faces_of[i] += 1;
+            vertices.extend(f.iter().copied());
+        }
+    }
+    let faces: u64 = faces_of.iter().sum();
+    if faces == 0 {
+        return None;
+    }
+    let patches = config
+        .layers
+        .iter()
+        .zip(&faces_of)
+        .enumerate()
+        .filter(|&(_, (_, &n))| n > 0)
+        .filter_map(|(i, (c, &n))| {
+            let (first, cf) = first_height(c)?;
+            Some(LayerPatch {
+                control: i as u32 + 1,
+                group: c.group.clone(),
+                faces: n,
+                layers: c.layers,
+                growth: c.growth,
+                first_height: first,
+                total_height: total_height(first, c.growth, c.layers),
+                y_plus: c.y_plus,
+                skin_friction: cf,
+            })
+        })
+        .collect();
+    Some(LayersSummary {
+        faces,
+        vertices: vertices.len() as u64,
+        controls: patches,
+    })
+}
+
+/// Record the controls that took no effect.
+pub fn record_ignored_controls(
+    model: &SurfaceModel,
+    repaired: &[RepairedPart],
+    config: &JobConfig,
+    log: &mut RecordLog,
+) {
+    if config.layers.is_empty() {
+        return;
+    }
+    let taken: Vec<Vec<Option<usize>>> = repaired
+        .iter()
+        .map(|r| face_controls(model, r, config))
+        .collect();
+    for (i, c) in config.layers.iter().enumerate() {
+        let parts: Vec<&RepairedPart> = repaired.iter().filter(|r| names(c, r)).collect();
+        let reason = if let Some(why) = invalid(c) {
+            Some(why)
+        } else if c.part.is_none() && c.group.is_none() {
+            Some(
+                "it names neither a part nor a group (layers grow only where a control names them)",
+            )
+        } else if parts.is_empty() {
+            Some("no selected part has this name or index")
+        } else if let Some(g) = c.group.as_deref()
+            && !model.groups.iter().position(|n| n == g).is_some_and(|id| {
+                parts
+                    .iter()
+                    .any(|r| face_groups(model, r).contains(&(id as u32)))
+            })
+        {
+            Some("no face of the selected parts is in this group")
+        } else if !taken.iter().flatten().any(|&t| t == Some(i)) {
+            Some("later controls cover every face it names")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let mut rec = Record::new(DefectCode::BlControlIgnored, Stage::Sizing)
+                .measured("control", i as u64 + 1)
+                .measured("layers", u64::from(c.layers))
+                .measured("reason", reason)
+                .hint("the boundary-layer control took no effect: its faces get no layers from it");
+            if let Some(p) = &c.part {
+                rec = rec.measured("part", p.clone());
+            }
+            if let Some(g) = &c.group {
+                rec = rec.measured("group", g.clone());
+            }
+            log.push(rec);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn control(layers: u32, growth: f64) -> LayerControl {
+        LayerControl {
+            part: Some("p".into()),
+            group: None,
+            layers,
+            growth,
+            first_height: Some(0.01),
+            y_plus: None,
+            reynolds: None,
+            reference_length: None,
+        }
+    }
+
+    #[test]
+    fn heights() {
+        assert!((total_height(0.01, 1.0, 5) - 0.05).abs() < 1e-15);
+        // 0.01 (1 + 2 + 4) = 0.07.
+        assert!((total_height(0.01, 2.0, 3) - 0.07).abs() < 1e-15);
+        // Re 10^6: 2 log10 Re - 0.65 = 11.35, Cf = 11.35^-2.3.
+        let cf = skin_friction(1e6).unwrap();
+        assert!((cf - libm::pow(11.35, -2.3)).abs() < 1e-15, "{cf}");
+        assert!((cf - 0.003_75).abs() < 1e-4, "{cf}");
+        let (h, used) = first_height_for_y_plus(1.0, 1e6, 1.0).unwrap();
+        assert_eq!(used, cf);
+        assert!(
+            (h - 1.0 / (1e6 * libm::sqrt(cf / 2.0))).abs() < 1e-18,
+            "{h}"
+        );
+        assert!((h - 2.31e-5).abs() < 1e-7, "{h}");
+        // Twice the y+, twice the height; a longer body, a taller cell.
+        assert!((first_height_for_y_plus(2.0, 1e6, 1.0).unwrap().0 - 2.0 * h).abs() < 1e-18);
+        assert!(first_height_for_y_plus(1.0, 1e6, 3.0).unwrap().0 > h);
+        assert!(skin_friction(1.0).is_none() && skin_friction(0.0).is_none());
+        assert!(skin_friction(f64::NAN).is_none() && skin_friction(f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn invalid_values() {
+        assert_eq!(invalid(&control(5, 1.2)), None);
+        assert_eq!(first_height(&control(5, 1.2)), Some((0.01, None)));
+        assert!(invalid(&control(0, 1.2)).is_some());
+        assert!(invalid(&control(MAX_LAYERS + 1, 1.2)).is_some());
+        assert!(invalid(&control(5, 0.9)).is_some());
+        assert!(invalid(&control(5, f64::NAN)).is_some());
+        let mut c = control(5, 1.2);
+        c.first_height = Some(-1.0);
+        assert!(invalid(&c).is_some());
+        c.first_height = None;
+        assert!(invalid(&c).is_some(), "neither height nor y+");
+        c.y_plus = Some(1.0);
+        assert!(invalid(&c).is_some(), "y+ without a Reynolds number");
+        c.reynolds = Some(1e6);
+        assert!(invalid(&c).is_some(), "y+ without a reference length");
+        c.reference_length = Some(2.0);
+        assert_eq!(invalid(&c), None);
+        let (h, cf) = first_height(&c).unwrap();
+        assert_eq!(
+            Some((h, cf.unwrap())),
+            first_height_for_y_plus(1.0, 1e6, 2.0)
+        );
+        c.reynolds = Some(1.5);
+        assert!(invalid(&c).is_some(), "Reynolds number too small");
+        c.reynolds = Some(1e6);
+        c.first_height = Some(0.01);
+        assert!(invalid(&c).is_some(), "both height and y+");
+        assert_eq!(first_height(&c), None);
+    }
+}
