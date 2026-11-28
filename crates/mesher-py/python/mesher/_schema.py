@@ -211,6 +211,8 @@ class DefectCode(str, Enum):
     BL_CONTROL_IGNORED = "BL_CONTROL_IGNORED"
     #: Boundary layers are thinner than asked where they do not fit
     BL_LAYERS_REDUCED = "BL_LAYERS_REDUCED"
+    #: A boundary layer would collide or invert, so its face stops below it
+    BL_COLLISION = "BL_COLLISION"
     #: Constrained Delaunay could not recover a facet
     MESH_RECOVERY_FAILED = "MESH_RECOVERY_FAILED"
     #: Steiner-point or element budget hit
@@ -693,6 +695,18 @@ class LayersSummary:
     faces: int
     """Faces with layers, of the part's faces."""
 
+    fewer_layer_faces: int
+    """Faces given fewer layers because a column of theirs has fewer (a
+    corner's, or at a border with a control of fewer layers): a
+    `BL_LAYERS_REDUCED` record (`fewer_layers`).
+    """
+
+    full_faces: int
+    """Faces with all the layers their control asks for."""
+
+    prisms: int
+    """Prisms built (each face's layers)."""
+
     reduced_columns: int
     """Columns given less height than their control asks (in a narrow gap,
     a converging region, at a corner, or beside one of those); each
@@ -702,6 +716,12 @@ class LayersSummary:
     smallest_height_ratio: float
     """The smallest share of its asked height a column is given (1 when
     none is reduced; 0 at a corner).
+    """
+
+    stopped_faces: int
+    """Faces stopped below what their columns allow, a prism of theirs
+    invalid or crossing the surface or other layers: `BL_COLLISION`
+    records.
     """
 
     vertices: int
@@ -720,8 +740,12 @@ class LayersSummary:
             corner_columns=v["corner_columns"],
             curved_border_columns=v["curved_border_columns"],
             faces=v["faces"],
+            fewer_layer_faces=v["fewer_layer_faces"],
+            full_faces=v["full_faces"],
+            prisms=v["prisms"],
             reduced_columns=v["reduced_columns"],
             smallest_height_ratio=float(v["smallest_height_ratio"]),
+            stopped_faces=v["stopped_faces"],
             vertices=v["vertices"],
             worst_lean_degrees=float(v["worst_lean_degrees"]),
         )

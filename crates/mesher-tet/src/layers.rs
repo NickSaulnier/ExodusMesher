@@ -32,6 +32,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use mesher_geom::bvh::{Bvh, Ray};
+use mesher_geom::intersect::faces_intersect;
 use mesher_geom::predicates::orient3d;
 use mesher_geom::vec3::{add, cross, dot, norm, scale, sub};
 use mesher_geom::{Aabb, Point3, Sign, TriangleSoup};
@@ -742,6 +743,352 @@ pub fn column_heights(
         given,
         reductions,
     }
+}
+
+/// Why a face's layers stop below what its columns allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stop {
+    /// The prism would not be valid: a corner of it inverted or flat (by
+    /// exact orientation).
+    Invalid,
+    /// The prism's top or its columns would cross the surface.
+    Surface,
+    /// The prism's top would cross a layer already built, or another of its
+    /// own layer.
+    Front,
+}
+
+impl Stop {
+    /// The name in records.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stop::Invalid => "invalid_prism",
+            Stop::Surface => "crosses_surface",
+            Stop::Front => "crosses_layers",
+        }
+    }
+}
+
+/// A column's layers: how many, and each one's height over the one below.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnSpec {
+    pub layers: u32,
+    pub growth: f64,
+}
+
+/// The prism layers grown from a surface's walls.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Layers {
+    /// The surface's points, then each column's points above its wall
+    /// vertex, layer by layer.
+    pub points: Vec<Point3>,
+    /// Each prism's bottom (as its wall face, oriented out of the volume)
+    /// and then its top, over the same columns.
+    pub prisms: Vec<[u32; 6]>,
+    /// Each prism's wall face and layer (1 at the wall).
+    pub prism_face: Vec<u32>,
+    pub prism_layer: Vec<u32>,
+    /// Per triangle, the layers its columns allow (the fewest of its three)
+    /// and the layers built; 0 for faces without layers.
+    pub face_allowed: Vec<u32>,
+    pub face_built: Vec<u32>,
+    /// The faces stopped below what their columns allow: the face, the
+    /// first layer refused, and why.
+    pub stops: Vec<(u32, u32, Stop)>,
+}
+
+impl Layers {
+    /// The point of column `c` at layer `k` (0 at the wall), as an index
+    /// into `points`, given the columns' first points.
+    fn id(vertex: u32, offset: Option<u32>, k: u32) -> u32 {
+        match (k, offset) {
+            (0, _) | (_, None) => vertex,
+            (k, Some(o)) => o + k - 1,
+        }
+    }
+}
+
+/// Whether a prism (`bottom` oriented out of the volume, `top` above it on
+/// the same columns) is valid: its six corners positively oriented, by
+/// exact orientation (each bottom corner's edges to its two neighbours and
+/// up its column, and each top corner's likewise, down).
+fn prism_valid(p: &[Point3], bottom: [u32; 3], top: [u32; 3]) -> bool {
+    let at = |i: u32| p[i as usize];
+    let [a, b, c] = bottom.map(at);
+    let [x, y, z] = top.map(at);
+    // Above the bottom means against its outward normal: negative.
+    let below = |q: Point3| orient3d(a, b, c, q) == Sign::Negative;
+    let corners_down = [(b, c, a, y), (c, a, b, z)]
+        .iter()
+        .all(|&(u, v, w, t)| orient3d(u, v, w, t) == Sign::Negative);
+    // The bottom corners below the top, on its outward side: positive.
+    let above = |q: Point3| orient3d(x, y, z, q) == Sign::Positive;
+    let corners_up = [(y, z, x, b), (z, x, y, c)]
+        .iter()
+        .all(|&(u, v, w, t)| orient3d(u, v, w, t) == Sign::Positive);
+    below(x) && corners_down && above(a) && corners_up
+}
+
+/// The prism layers on the wall faces (`wall[t]`) of a closed surface
+/// oriented out of its volume, along `columns` (from
+/// [`marching_directions`]) to the heights `heights` (from
+/// [`column_heights`]), each column's layers as `specs` says (in the order
+/// of `columns.vertices`; a column given no height has none). A face gets
+/// prisms up to the layers all three of its columns have; each layer is
+/// built over every face that allows it, and a prism that is not valid, or
+/// whose top crosses a layer built before or another of its own layer, or
+/// whose top or columns cross the surface, stops its face at the layer
+/// below (exact tests on the f64 points); the layer is checked again until
+/// none does. A border column slides along the surface beside the walls
+/// by design, so the surface faces it lies in (exactly coplanar with its
+/// segment) are not tested against it or the tops it holds up; and a
+/// first-layer column's foot touches the faces around its vertex.
+/// Deterministic.
+#[must_use]
+pub fn build_layers(
+    points: &[Point3],
+    triangles: &[[u32; 3]],
+    wall: &[bool],
+    columns: &Columns,
+    heights: &Heights,
+    specs: &[ColumnSpec],
+) -> Layers {
+    let nc = columns.vertices.len();
+    let is_wall = |t: usize| wall.get(t).copied().unwrap_or(false);
+    // Each column's layers, and its points.
+    let mut all = points.to_vec();
+    let mut offset: Vec<Option<u32>> = vec![None; nc];
+    let mut count = vec![0u32; nc];
+    for i in 0..nc {
+        let spec = specs.get(i).copied().unwrap_or(ColumnSpec {
+            layers: 0,
+            growth: 1.0,
+        });
+        let total = heights.given.get(i).copied().unwrap_or(0.0);
+        if spec.layers == 0 || !(total > 0.0 && total.is_finite()) {
+            continue;
+        }
+        let n = spec.layers;
+        let g = spec.growth;
+        let fraction = |k: u32| {
+            if g == 1.0 {
+                f64::from(k) / f64::from(n)
+            } else {
+                (libm::pow(g, f64::from(k)) - 1.0) / (libm::pow(g, f64::from(n)) - 1.0)
+            }
+        };
+        let base = all[columns.vertices[i] as usize];
+        offset[i] = Some(all.len() as u32);
+        count[i] = n;
+        for k in 1..=n {
+            all.push(add(base, scale(columns.directions[i], total * fraction(k))));
+        }
+    }
+    let col = |v: u32| columns.vertices.binary_search(&v).ok();
+    let interior: Vec<bool> = columns
+        .kinds
+        .iter()
+        .map(|&k| k == ColumnKind::Interior)
+        .collect();
+
+    // Per wall face: its columns and the layers they allow.
+    let mut face_allowed = vec![0u32; triangles.len()];
+    let mut face_cols: Vec<Option<[usize; 3]>> = vec![None; triangles.len()];
+    for (f, tri) in triangles.iter().enumerate() {
+        if !is_wall(f) {
+            continue;
+        }
+        if let (Some(a), Some(b), Some(c)) = (col(tri[0]), col(tri[1]), col(tri[2])) {
+            face_cols[f] = Some([a, b, c]);
+            face_allowed[f] = count[a].min(count[b]).min(count[c]);
+        }
+    }
+    let mut alive = face_allowed.clone();
+    let top_of = |f: usize, k: u32, cols: [usize; 3]| -> [u32; 3] {
+        let tri = triangles[f];
+        [0, 1, 2].map(|j| Layers::id(tri[j], offset[cols[j]], k))
+    };
+
+    let surface = TriangleSoup::new(&all, triangles).ok().map(Bvh::new);
+    let mut stops: Vec<(u32, u32, Stop)> = Vec::new();
+    let mut prisms = Vec::new();
+    let mut prism_face = Vec::new();
+    let mut prism_layer = Vec::new();
+    let mut tops_so_far: Vec<[u32; 3]> = Vec::new();
+    let max_layers = alive.iter().copied().max().unwrap_or(0);
+    for k in 1..=max_layers {
+        loop {
+            let faces: Vec<usize> = (0..triangles.len()).filter(|&f| alive[f] >= k).collect();
+            let mut bad: Vec<(usize, Stop)> = Vec::new();
+            let mut tops = Vec::with_capacity(faces.len());
+            for &f in &faces {
+                let Some(cols) = face_cols[f] else { continue };
+                let bottom = top_of(f, k - 1, cols);
+                let top = top_of(f, k, cols);
+                if !prism_valid(&all, bottom, top) {
+                    bad.push((f, Stop::Invalid));
+                }
+                tops.push((f, top));
+            }
+            // The new tops against each other and the tops built before.
+            // This layer's column segments, each with a face it holds up.
+            let mut segments: Vec<(usize, [u32; 3])> = Vec::new();
+            for &(f, _) in &tops {
+                let Some(cols) = face_cols[f] else { continue };
+                for (j, &c) in cols.iter().enumerate() {
+                    let v = triangles[f][j];
+                    let (lo, hi) = (Layers::id(v, offset[c], k - 1), Layers::id(v, offset[c], k));
+                    segments.push((f, [lo, hi, hi]));
+                }
+            }
+            if let Some(hit) = front_crossings(&all, &tops, &tops_so_far, &segments) {
+                bad.extend(hit.into_iter().map(|f| (f, Stop::Front)));
+            }
+            // The new tops and column segments against the surface.
+            if let Some(bvh) = &surface {
+                // Each probe: a top or a column segment (a triangle with a
+                // repeated point), its face, and the segments of the border
+                // columns it has, which lie on the faces beside the walls.
+                let mut probe: Vec<[u32; 3]> = Vec::new();
+                let mut owner: Vec<usize> = Vec::new();
+                let mut slides: Vec<Vec<(u32, u32)>> = Vec::new();
+                for &(f, top) in &tops {
+                    let Some(cols) = face_cols[f] else { continue };
+                    let mut border = Vec::new();
+                    for (j, &c) in cols.iter().enumerate() {
+                        let v = triangles[f][j];
+                        let seg = (Layers::id(v, offset[c], k - 1), Layers::id(v, offset[c], k));
+                        let on_border = !interior[c];
+                        if on_border {
+                            border.push(seg);
+                        }
+                        probe.push([seg.0, seg.1, seg.1]);
+                        owner.push(f);
+                        slides.push(if on_border { vec![seg] } else { Vec::new() });
+                    }
+                    probe.push(top);
+                    owner.push(f);
+                    slides.push(border);
+                }
+                if let Ok(soup) = TriangleSoup::new(&all, &probe) {
+                    let probes = Bvh::new(soup);
+                    let at = |t: [u32; 3]| t.map(|v| all[v as usize]);
+                    for (i, sf) in probes.overlaps_with(bvh) {
+                        let (i, sf) = (i as usize, sf as usize);
+                        let (pi, si) = (probe[i], triangles[sf]);
+                        // A first-layer column starts on the faces around
+                        // its vertex: that contact is its foot.
+                        if k == 1 && pi[1] == pi[2] && si.contains(&pi[0]) {
+                            continue;
+                        }
+                        // A border column slides on the faces it lies in.
+                        let [a, b, c] = at(si);
+                        let lies_in = |&(lo, hi): &(u32, u32)| {
+                            orient3d(a, b, c, all[lo as usize]) == Sign::Zero
+                                && orient3d(a, b, c, all[hi as usize]) == Sign::Zero
+                        };
+                        if slides[i].iter().any(lies_in) {
+                            continue;
+                        }
+                        if faces_intersect(pi, at(pi), si, at(si)) {
+                            bad.push((owner[i], Stop::Surface));
+                        }
+                    }
+                }
+            }
+            if bad.is_empty() {
+                for (f, top) in tops {
+                    let Some(cols) = face_cols[f] else { continue };
+                    let bottom = top_of(f, k - 1, cols);
+                    prisms.push([bottom[0], bottom[1], bottom[2], top[0], top[1], top[2]]);
+                    prism_face.push(f as u32);
+                    prism_layer.push(k);
+                    tops_so_far.push(top);
+                }
+                break;
+            }
+            bad.sort_unstable();
+            bad.dedup_by_key(|b| b.0);
+            for (f, why) in bad {
+                if alive[f] >= k {
+                    alive[f] = k - 1;
+                    stops.push((f as u32, k, why));
+                }
+            }
+        }
+    }
+    let face_built = alive;
+    stops.sort_unstable();
+    Layers {
+        points: all,
+        prisms,
+        prism_face,
+        prism_layer,
+        face_allowed,
+        face_built,
+        stops,
+    }
+}
+
+/// The faces among `tops` (face, its top) whose top crosses another of
+/// them or one of `before` (other than along the columns they share), or
+/// whose column segment (in `segments`, as triangles with a repeated point)
+/// meets one of those tops other than at its own ends; `None` when none
+/// does. The segments catch layers that pass through each other with their
+/// tops parallel, so that no two tops cross.
+fn front_crossings(
+    points: &[Point3],
+    tops: &[(usize, [u32; 3])],
+    before: &[[u32; 3]],
+    segments: &[(usize, [u32; 3])],
+) -> Option<Vec<usize>> {
+    let new: Vec<[u32; 3]> = tops.iter().map(|&(_, t)| t).collect();
+    let at = |t: [u32; 3]| t.map(|v| points[v as usize]);
+    let mut hit = Vec::new();
+    let soup = TriangleSoup::new(points, &new).ok()?;
+    let bvh = Bvh::new(soup);
+    for (i, j) in bvh.self_overlaps() {
+        let (a, b) = (new[i as usize], new[j as usize]);
+        if faces_intersect(a, at(a), b, at(b)) {
+            hit.push(tops[i as usize].0);
+            hit.push(tops[j as usize].0);
+        }
+    }
+    let old = if before.is_empty() {
+        None
+    } else {
+        TriangleSoup::new(points, before).ok().map(Bvh::new)
+    };
+    if let Some(old) = &old {
+        for (i, j) in bvh.overlaps_with(old) {
+            let (a, b) = (new[i as usize], before[j as usize]);
+            if faces_intersect(a, at(a), b, at(b)) {
+                hit.push(tops[i as usize].0);
+            }
+        }
+    }
+    // A segment against a top that has neither of its ends.
+    let segs: Vec<[u32; 3]> = segments.iter().map(|&(_, s)| s).collect();
+    if let Ok(soup) = TriangleSoup::new(points, &segs) {
+        let sb = Bvh::new(soup);
+        let mut check = |pairs: Vec<(u32, u32)>, against: &[[u32; 3]]| {
+            for (i, j) in pairs {
+                let (s, t) = (segs[i as usize], against[j as usize]);
+                if t.contains(&s[0]) || t.contains(&s[1]) {
+                    continue;
+                }
+                if faces_intersect(s, at(s), t, at(t)) {
+                    hit.push(segments[i as usize].0);
+                }
+            }
+        };
+        check(sb.overlaps_with(&bvh), &new);
+        if let Some(old) = &old {
+            check(sb.overlaps_with(old), before);
+        }
+    }
+    (!hit.is_empty()).then_some(hit)
 }
 
 #[cfg(test)]

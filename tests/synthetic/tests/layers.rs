@@ -113,6 +113,11 @@ fn only_named_faces_get_layers() {
     // Every face of `b` has layers: no border; its corners lean 54.74
     // degrees from each of their three faces (stage 2).
     assert_eq!((b.border_columns, b.corner_columns), (0, 0));
+    // Stage 4: 10 faces of 3 layers and the lid's 2 of 5, all built.
+    assert_eq!(
+        (b.prisms, b.full_faces, b.fewer_layer_faces, b.stopped_faces),
+        (40, 12, 0, 0)
+    );
     assert!(
         (b.worst_lean_degrees - 54.7356).abs() < 1e-3,
         "{}",
@@ -129,6 +134,7 @@ fn only_named_faces_get_layers() {
     assert_eq!((lid.faces, lid.vertices, lid.border_columns), (2, 4, 4));
     assert_eq!((lid.curved_border_columns, lid.corner_columns), (0, 0));
     assert!(lid.worst_lean_degrees < 1e-6, "{}", lid.worst_lean_degrees);
+    assert_eq!((lid.prisms, lid.full_faces), (6, 2));
 
     // A group control without a part covers that group in every part.
     let config = JobConfig {
@@ -260,6 +266,8 @@ fn layers_that_do_not_fit_are_reduced_and_recorded() {
     let asked = total_height(0.01, 1.5, 5);
     assert!((asked - 0.131_875).abs() < 1e-12);
     assert_eq!((s.faces, s.vertices, s.reduced_columns), (2, 4, 4));
+    // Compressed, not dropped: all five layers, in 0.08.
+    assert_eq!((s.prisms, s.full_faces, s.stopped_faces), (10, 2, 0));
     assert!(
         (s.smallest_height_ratio - 0.08 / asked).abs() < 1e-9,
         "{}",
@@ -290,5 +298,48 @@ fn layers_that_do_not_fit_are_reduced_and_recorded() {
         log.records()
             .iter()
             .all(|r| r.code != DefectCode::BlLayersReduced)
+    );
+}
+
+#[test]
+fn a_border_with_fewer_layers_is_recorded() {
+    // All of `b` in 4 layers, then its lid in 2: the lid's columns take 2,
+    // so the eight side faces touching them get 2 of their 4.
+    let config = JobConfig {
+        layers: vec![
+            control(Some("b"), None, 4, 0.01),
+            control(Some("b"), Some("lid"), 2, 0.01),
+        ],
+        ..JobConfig::default()
+    };
+    let (model, parts) = repaired(&scene(), &config);
+    let mut log = RecordLog::new();
+    let b = part_layers(&model, &parts[1], &config, &mut log).unwrap();
+    assert_eq!(
+        (b.fewer_layer_faces, b.full_faces, b.stopped_faces),
+        (8, 4, 0)
+    );
+    // The lid's two faces get their 2, the floor's two their 4, the sides 2.
+    assert_eq!(b.prisms, 2 * 2 + 2 * 4 + 8 * 2);
+    let fewer: Vec<&Record> = log
+        .records()
+        .iter()
+        .filter(|r| r.code == DefectCode::BlLayersReduced)
+        .collect();
+    assert_eq!(fewer.len(), 1, "{fewer:?}");
+    let r = fewer[0];
+    assert_eq!(r.measured["cause"], "fewer_layers");
+    assert_eq!(r.measured["faces"], 8);
+    assert_eq!(
+        (
+            r.measured["asked_layers"].as_u64(),
+            r.measured["given_layers"].as_u64()
+        ),
+        (Some(4), Some(2))
+    );
+    assert!(
+        log.records()
+            .iter()
+            .all(|r| r.code != DefectCode::BlCollision)
     );
 }

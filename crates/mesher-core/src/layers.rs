@@ -21,11 +21,18 @@
 //! (`mesher_tet::layers::column_heights`: narrow gaps, converging columns,
 //! corners, and spread to the neighbours); each cause of reduction in a part
 //! is a `BL_LAYERS_REDUCED` warning at its worst column.
+//!
+//! Stage 4: the prisms are built layer by layer
+//! (`mesher_tet::layers::build_layers`), a face's layers stopping below a
+//! prism that would invert or cross the surface or other layers (one
+//! `BL_COLLISION` warning per cause), and a face given fewer layers than
+//! asked because a column of its has fewer recorded too.
 
 use std::collections::BTreeSet;
 
 use mesher_tet::layers::{
-    ColumnKind, DirectionParams, HeightParams, Reduction, column_heights, marching_directions,
+    ColumnKind, ColumnSpec, DirectionParams, HeightParams, Layers, Reduction, Stop, build_layers,
+    column_heights, marching_directions,
 };
 
 use crate::features::face_groups;
@@ -175,13 +182,23 @@ pub fn face_controls(
 
 /// The layers `r`'s controls ask for, and what fits; `None` when no control
 /// covers any of its faces. Each cause of reduction is a `BL_LAYERS_REDUCED`
-/// record in `log`.
+/// record in `log`, each cause of a face stopping a `BL_COLLISION`.
 pub fn part_layers(
     model: &SurfaceModel,
     r: &RepairedPart,
     config: &JobConfig,
     log: &mut RecordLog,
 ) -> Option<LayersSummary> {
+    part_layer_mesh(model, r, config, log).map(|(s, _)| s)
+}
+
+/// [`part_layers`], with the prisms built.
+pub fn part_layer_mesh(
+    model: &SurfaceModel,
+    r: &RepairedPart,
+    config: &JobConfig,
+    log: &mut RecordLog,
+) -> Option<(LayersSummary, Layers)> {
     let controls = face_controls(model, r, config);
     let mut faces_of = vec![0u64; config.layers.len()];
     let mut vertices = BTreeSet::new();
@@ -226,6 +243,33 @@ pub fn part_layers(
         &HeightParams::default(),
     );
     record_reductions(r, &columns.vertices, &heights, log);
+    let specs: Vec<ColumnSpec> = column_control
+        .iter()
+        .map(|c| {
+            c.map_or(
+                ColumnSpec {
+                    layers: 0,
+                    growth: 1.0,
+                },
+                |c| ColumnSpec {
+                    layers: config.layers[c].layers,
+                    growth: config.layers[c].growth,
+                },
+            )
+        })
+        .collect();
+    let built = build_layers(&r.points, &r.faces, &wall, &columns, &heights, &specs);
+    let asked_layers: Vec<u32> = controls
+        .iter()
+        .map(|c| c.map_or(0, |c| config.layers[c].layers))
+        .collect();
+    let fewer: Vec<usize> = (0..r.faces.len())
+        .filter(|&f| built.face_allowed[f] < asked_layers[f])
+        .collect();
+    let full = (0..r.faces.len())
+        .filter(|&f| asked_layers[f] > 0 && built.face_built[f] == asked_layers[f])
+        .count();
+    record_stops(r, &built, &asked_layers, &fewer, log);
     let patches = config
         .layers
         .iter()
@@ -247,7 +291,7 @@ pub fn part_layers(
             })
         })
         .collect();
-    Some(LayersSummary {
+    let summary = LayersSummary {
         faces,
         vertices: vertices.len() as u64,
         border_columns: (columns.count(ColumnKind::Border)
@@ -257,8 +301,72 @@ pub fn part_layers(
         worst_lean_degrees: columns.worst_lean_degrees(),
         reduced_columns: heights.reduced() as u64,
         smallest_height_ratio: heights.smallest_ratio(),
+        prisms: built.prisms.len() as u64,
+        full_faces: full as u64,
+        fewer_layer_faces: fewer.len() as u64,
+        stopped_faces: built.stops.len() as u64,
         controls: patches,
-    })
+    };
+    Some((summary, built))
+}
+
+/// The centroid of face `f` of `r`.
+fn centroid(r: &RepairedPart, f: usize) -> [f64; 3] {
+    let [a, b, c] = r.faces[f].map(|v| r.points[v as usize]);
+    [0, 1, 2].map(|k| (a[k] + b[k] + c[k]) / 3.0)
+}
+
+/// One `BL_LAYERS_REDUCED` warning (`fewer_layers`) for the faces given
+/// fewer layers than asked because a column of theirs has fewer, and one
+/// `BL_COLLISION` warning per cause of a face stopping, each at its first
+/// face.
+fn record_stops(
+    r: &RepairedPart,
+    built: &Layers,
+    asked: &[u32],
+    fewer: &[usize],
+    log: &mut RecordLog,
+) {
+    if let Some(&f) = fewer.first() {
+        log.push(
+            Record::new(DefectCode::BlLayersReduced, Stage::VolumeMesh)
+                .part(&r.name)
+                .measured("cause", "fewer_layers")
+                .measured("faces", fewer.len() as u64)
+                .measured("asked_layers", u64::from(asked[f]))
+                .measured("given_layers", u64::from(built.face_allowed[f]))
+                .point(centroid(r, f))
+                .hint("these faces get no more layers than the fewest of their columns: a corner's (none), or at a border with a control of fewer layers"),
+        );
+    }
+    for why in [Stop::Invalid, Stop::Surface, Stop::Front] {
+        let stopped: Vec<&(u32, u32, Stop)> = built.stops.iter().filter(|s| s.2 == why).collect();
+        let Some(&&(f, k, _)) = stopped.iter().min_by_key(|s| (s.1, s.0)) else {
+            continue;
+        };
+        let hint = match why {
+            Stop::Invalid => {
+                "a prism of these faces would invert (its columns cross or lean too far apart): their layers stop below it"
+            }
+            Stop::Surface => {
+                "a prism of these faces would cross the surface: their layers stop below it"
+            }
+            Stop::Front => {
+                "a prism of these faces would cross other layers: their layers stop below it"
+            }
+        };
+        log.push(
+            Record::new(DefectCode::BlCollision, Stage::VolumeMesh)
+                .part(&r.name)
+                .measured("cause", why.as_str())
+                .measured("faces", stopped.len() as u64)
+                .measured("layer", u64::from(k))
+                .measured("given_layers", u64::from(k - 1))
+                .measured("asked_layers", u64::from(asked[f as usize]))
+                .point(centroid(r, f as usize))
+                .hint(hint),
+        );
+    }
 }
 
 /// One `BL_LAYERS_REDUCED` warning per cause of reduction in the part, at
@@ -382,6 +490,57 @@ pub fn record_ignored_controls(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn stops_are_recorded_by_cause() {
+        let r = RepairedPart {
+            part: 0,
+            name: "p".into(),
+            points: vec![[0.0; 3], [3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 3.0]],
+            faces: vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+            vertex_origin: vec![None; 4],
+            face_origin: vec![None; 4],
+            summary: crate::report::RepairSummary {
+                faces_before: 4,
+                faces_after: 4,
+                vertices_before: 4,
+                vertices_after: 4,
+                gate_passed: true,
+                rung: 1,
+                components_before: 1,
+                components_after: 1,
+                euler_before: 2,
+                euler_after: 2,
+            },
+        };
+        let built = Layers {
+            face_allowed: vec![3, 3, 3, 1],
+            face_built: vec![1, 2, 1, 1],
+            stops: vec![
+                (0, 2, Stop::Front),
+                (1, 3, Stop::Front),
+                (2, 2, Stop::Invalid),
+            ],
+            ..Layers::default()
+        };
+        let mut log = RecordLog::new();
+        record_stops(&r, &built, &[3, 3, 3, 3], &[3], &mut log);
+        let rec = log.records();
+        assert_eq!(rec.len(), 3);
+        assert_eq!(rec[0].code, DefectCode::BlLayersReduced);
+        assert_eq!(rec[0].measured["cause"], "fewer_layers");
+        assert_eq!(rec[0].measured["given_layers"], 1);
+        assert_eq!(rec[0].location.point, Some([1.0, 1.0, 1.0]));
+        // Invalid first, then the front: two faces, the first at layer 2.
+        assert_eq!(rec[1].code, DefectCode::BlCollision);
+        assert_eq!(rec[1].measured["cause"], "invalid_prism");
+        assert_eq!(rec[2].measured["cause"], "crosses_layers");
+        assert_eq!(rec[2].measured["faces"], 2);
+        assert_eq!(rec[2].measured["layer"], 2);
+        assert_eq!(rec[2].measured["given_layers"], 1);
+        assert_eq!(rec[2].location.point, Some([1.0, 1.0, 0.0]));
+        assert_eq!(rec[2].part.as_deref(), Some("p"));
+    }
 
     fn control(layers: u32, growth: f64) -> LayerControl {
         LayerControl {

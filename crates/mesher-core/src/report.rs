@@ -107,6 +107,7 @@ defect_codes! {
     SizeControlIgnored = "SIZE_CONTROL_IGNORED", Warning, "A size control took no effect";
     BlControlIgnored = "BL_CONTROL_IGNORED", Warning, "A boundary-layer control took no effect";
     BlLayersReduced = "BL_LAYERS_REDUCED", Warning, "Boundary layers are thinner than asked where they do not fit";
+    BlCollision = "BL_COLLISION", Warning, "A boundary layer would collide or invert, so its face stops below it";
     MeshRecoveryFailed = "MESH_RECOVERY_FAILED", Error, "Constrained Delaunay could not recover a facet";
     MeshBudgetExceeded = "MESH_BUDGET_EXCEEDED", Error, "Steiner-point or element budget hit";
     GeoCapacityExceeded = "GEO_CAPACITY_EXCEEDED", Fatal, "Part too large for 32-bit vertex and face indices";
@@ -990,6 +991,18 @@ pub struct LayersSummary {
     /// The smallest share of its asked height a column is given (1 when
     /// none is reduced; 0 at a corner).
     pub smallest_height_ratio: f64,
+    /// Prisms built (each face's layers).
+    pub prisms: u64,
+    /// Faces with all the layers their control asks for.
+    pub full_faces: u64,
+    /// Faces given fewer layers because a column of theirs has fewer (a
+    /// corner's, or at a border with a control of fewer layers): a
+    /// `BL_LAYERS_REDUCED` record (`fewer_layers`).
+    pub fewer_layer_faces: u64,
+    /// Faces stopped below what their columns allow, a prism of theirs
+    /// invalid or crossing the surface or other layers: `BL_COLLISION`
+    /// records.
+    pub stopped_faces: u64,
     /// Each control that covers some of the part's faces, in the order
     /// listed.
     pub controls: Vec<LayerPatch>,

@@ -323,6 +323,11 @@
           "const": "BL_LAYERS_REDUCED"
         },
         {
+          "description": "A boundary layer would collide or invert, so its face stops below it",
+          "type": "string",
+          "const": "BL_COLLISION"
+        },
+        {
           "description": "Constrained Delaunay could not recover a facet",
           "type": "string",
           "const": "MESH_RECOVERY_FAILED"
@@ -1006,6 +1011,24 @@
           "format": "uint64",
           "minimum": 0
         },
+        "fewer_layer_faces": {
+          "description": "Faces given fewer layers because a column of theirs has fewer (a\ncorner's, or at a border with a control of fewer layers): a\n`BL_LAYERS_REDUCED` record (`fewer_layers`).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "full_faces": {
+          "description": "Faces with all the layers their control asks for.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "prisms": {
+          "description": "Prisms built (each face's layers).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
         "reduced_columns": {
           "description": "Columns given less height than their control asks (in a narrow gap,\na converging region, at a corner, or beside one of those); each\ncause is a `BL_LAYERS_REDUCED` record.",
           "type": "integer",
@@ -1016,6 +1039,12 @@
           "description": "The smallest share of its asked height a column is given (1 when\nnone is reduced; 0 at a corner).",
           "type": "number",
           "format": "double"
+        },
+        "stopped_faces": {
+          "description": "Faces stopped below what their columns allow, a prism of theirs\ninvalid or crossing the surface or other layers: `BL_COLLISION`\nrecords.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
         "vertices": {
           "description": "Their vertices (the columns layers grow along).",
@@ -1038,6 +1067,10 @@
         "worst_lean_degrees",
         "reduced_columns",
         "smallest_height_ratio",
+        "prisms",
+        "full_faces",
+        "fewer_layer_faces",
+        "stopped_faces",
         "controls"
       ]
     },
