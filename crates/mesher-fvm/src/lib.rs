@@ -38,10 +38,24 @@ pub struct PoissonResult {
     /// Volume-weighted RMS error at cell centroids.
     pub l2_error: f64,
     pub max_error: f64,
+    /// The cell of the largest error.
+    pub worst_cell: usize,
     /// Conjugate-gradient iterations, summed over correction passes.
     pub iterations: usize,
     pub correction_passes: usize,
+    /// Whether the non-orthogonal correction converged (always, for
+    /// [`Scheme::TwoPoint`]). When it did not, within [`MAX_PASSES`] or
+    /// because its change grew past [`DIVERGED`] times the smallest so far,
+    /// the errors are those of the pass whose change was smallest.
+    pub converged: bool,
 }
+
+/// At most this many non-orthogonal correction passes.
+pub const MAX_PASSES: usize = 60;
+
+/// The correction is taken to diverge once a pass changes the solution by
+/// this many times the smallest change of any pass before it.
+pub const DIVERGED: f64 = 4.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FvmError {
@@ -433,8 +447,13 @@ fn solve_on(
     let mut x = vec![0.0f64; n];
     let mut iterations = m.solve(&rhs, &mut x)?;
     let mut passes = 0;
+    let mut converged = true;
     if scheme == Scheme::Corrected {
-        for _ in 0..60 {
+        // The pass whose change was smallest, kept in case the correction
+        // does not converge.
+        let mut best: Option<(f64, Vec<f64>)> = None;
+        converged = false;
+        for _ in 0..MAX_PASSES {
             passes += 1;
             let grad = gradients(faces, centroids, &x, exact);
             let mut b = rhs.clone();
@@ -458,25 +477,40 @@ fn solve_on(
                 .fold(0.0, f64::max);
             let size = x.iter().map(|v| v.abs()).fold(0.0, f64::max).max(1e-300);
             if change <= 1e-10 * size {
+                converged = true;
                 break;
             }
+            match &best {
+                Some((smallest, _)) if change > DIVERGED * smallest => break,
+                Some((smallest, _)) if change >= *smallest => {}
+                _ => best = Some((change, x.clone())),
+            }
+        }
+        if !converged && let Some((_, kept)) = best {
+            x = kept;
         }
     }
 
     let total: f64 = volumes.iter().sum();
     let mut sq = 0.0;
     let mut max_error = 0.0f64;
+    let mut worst_cell = 0;
     for i in 0..n {
         let e = (x[i] - exact(centroids[i])).abs();
         sq += volumes[i] * e * e;
-        max_error = max_error.max(e);
+        if e > max_error {
+            max_error = e;
+            worst_cell = i;
+        }
     }
     Ok(PoissonResult {
         cells: n,
         l2_error: (sq / total).sqrt(),
         max_error,
+        worst_cell,
         iterations,
         correction_passes: passes,
+        converged,
     })
 }
 

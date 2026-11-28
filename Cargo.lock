@@ -2031,6 +2031,7 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "mesher-core",
+ "mesher-fvm",
  "mesher-geom",
  "mesher-io",
  "mesher-tet",

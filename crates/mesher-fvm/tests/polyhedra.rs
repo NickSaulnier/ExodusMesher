@@ -120,6 +120,7 @@ fn duals_of_conforming_meshes_converge() {
             r.correction_passes,
             two.l2_error
         );
+        assert!(r.converged && tets.converged);
         errors.push(r.l2_error);
     }
     assert!(

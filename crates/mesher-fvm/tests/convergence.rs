@@ -60,6 +60,7 @@ fn conforming_meshes_converge() {
             q.max_non_orthogonality_degrees,
             q.mean_non_orthogonality_degrees
         );
+        assert!(r.converged);
         errors.push(r.l2_error);
     }
     // With the non-orthogonal correction the error falls by a clear factor
