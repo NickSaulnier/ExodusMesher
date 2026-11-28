@@ -153,7 +153,7 @@ About 45% of Thingi10k models self-intersect and 29% have several components; th
 
 ## Phase 2 · Surfaces and formats
 
-Milestones 18 to 21 moved to `PLAN.md` (Phase 8) when Milestone 18 started on Nov 22, 2026, with Phase 1's exit criterion deferred by decision; the descriptions here stay as the outline.
+Milestones 18 to 21 moved to `PLAN.md` (Phase 8) when Milestone 18 started on Nov 22, 2026, with Phase 1's exit criterion deferred by decision; the descriptions here stay as the outline. Done Nov 28, 2026 (`PLAN.md` > Phase 8); Milestone 21's check in your own solver was skipped by decision.
 
 **Goal.** Meshes that respect sharp features and named boundaries, size themselves sensibly, and load in the major open solvers.
 
