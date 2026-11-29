@@ -522,7 +522,11 @@ impl Reduction {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeightParams {
     /// The share of the distance to a facing surface with layers a column
-    /// may take (below a half, so both sides and the core fit).
+    /// may take (below a half, so both sides and the core fit). A quarter,
+    /// so that the core keeps half the gap: the surface there is sized to
+    /// the gap, and a core thinner than its faces are wide is flat tets
+    /// (measured Nov 29, 2026: at 0.4, a thin CAD part's core had 11,022
+    /// faces over 70° of non-orthogonality; at 0.25, 4).
     pub gap_fraction: f64,
     /// The share of the distance to a facing surface without layers.
     pub free_fraction: f64,
@@ -541,7 +545,7 @@ pub struct HeightParams {
 impl Default for HeightParams {
     fn default() -> HeightParams {
         HeightParams {
-            gap_fraction: 0.4,
+            gap_fraction: 0.25,
             free_fraction: 0.8,
             min_edge_ratio: 0.5,
             slope: 0.5,

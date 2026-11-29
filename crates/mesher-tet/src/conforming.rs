@@ -76,6 +76,12 @@ pub struct ConformingParams {
     /// smaller than this (recovery always may). Without a floor, input
     /// segments meeting at small angles encroach on each other forever.
     pub min_boundary_size: f64,
+    /// Whether refinement and sliver removal may split the boundary at all
+    /// (above `min_boundary_size`); recovery always may. Off, a point that
+    /// would encroach a boundary piece is refused, as below the floor, and
+    /// quality refinement still runs in the interior (Milestone 23: the
+    /// core of a part with boundary layers, whose surface is the layers').
+    pub split_boundary: bool,
     /// Tets with a smaller dihedral angle are slivers.
     pub sliver_degrees: f64,
     pub sliver_rounds: usize,
@@ -105,6 +111,7 @@ impl ConformingParams {
             max_points: 0,
             max_work: 0,
             min_boundary_size: max_circumradius / 16.0,
+            split_boundary: true,
             sliver_degrees: 10.0,
             sliver_rounds: 2,
             smooth_passes: 4,
@@ -1000,7 +1007,9 @@ impl Builder<'_> {
     fn split_edge(&mut self, u: u32, v: u32) -> Result<bool, ConformingError> {
         let _prof = crate::prof::scope("conforming::split_edge");
         if self.floored
-            && distance_squared(self.pos(u), self.pos(v)) < self.params.min_boundary_size.powi(2)
+            && (!self.params.split_boundary
+                || distance_squared(self.pos(u), self.pos(v))
+                    < self.params.min_boundary_size.powi(2))
         {
             return Ok(false);
         }
@@ -1137,9 +1146,10 @@ impl Builder<'_> {
         let [a, b, c] = t.map(|x| self.pos(x));
         let floor = self.params.min_boundary_size.powi(2);
         if self.floored
-            && [(a, b), (b, c), (c, a)]
-                .iter()
-                .all(|&(x, y)| distance_squared(x, y) < floor)
+            && (!self.params.split_boundary
+                || [(a, b), (b, c), (c, a)]
+                    .iter()
+                    .all(|&(x, y)| distance_squared(x, y) < floor))
         {
             return Ok(false);
         }

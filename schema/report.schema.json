@@ -333,6 +333,11 @@
           "const": "BL_JOIN_FAILED"
         },
         {
+          "description": "A cell of the joined boundary layers is inverted, so the part keeps no layers",
+          "type": "string",
+          "const": "BL_INVERTED_PRISM"
+        },
+        {
           "description": "Constrained Delaunay could not recover a facet",
           "type": "string",
           "const": "MESH_RECOVERY_FAILED"
@@ -813,6 +818,123 @@
       },
       "additionalProperties": false
     },
+    "JoinedQuality": {
+      "description": "The quality of a part's layers joined to its tet core (Milestone 23),\nmeasured as `dual`'s, on the centres a solver computes, over every cell\n(the layers' prisms, pyramids and tets, and the core's tets); a cell's\nsize is its longest edge, as for `mesh`.",
+      "type": "object",
+      "properties": {
+        "boundary_max_skewness": {
+          "description": "The largest skewness of a boundary face as `checkMesh` reports it,\nas `dual`'s.",
+          "type": "number",
+          "format": "double"
+        },
+        "cells": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "faces": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "max_flatness_degrees": {
+          "description": "The largest angle between a face's triangles (about its nodes'\naverage) and the face: 0 when every quad is planar.",
+          "type": "number",
+          "format": "double"
+        },
+        "max_non_orthogonality_degrees": {
+          "description": "As `mesh`'s, on interior faces.",
+          "type": "number",
+          "format": "double"
+        },
+        "max_size_ratio": {
+          "description": "Largest ratio between face neighbours' longest edges, against\n`VOL_GRADATION`'s limit.",
+          "type": "number",
+          "format": "double"
+        },
+        "max_skewness": {
+          "type": "number",
+          "format": "double"
+        },
+        "mean_non_orthogonality_degrees": {
+          "type": "number",
+          "format": "double"
+        },
+        "top_faces": {
+          "description": "The layer top: the faces between a cell in the layers and a core\ntet, their non-orthogonality (largest and mean), skewness, and the\nvolume jump across them (the larger cell's volume over the\nsmaller's, largest and mean).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "top_max_non_orthogonality_degrees": {
+          "type": "number",
+          "format": "double"
+        },
+        "top_max_skewness": {
+          "type": "number",
+          "format": "double"
+        },
+        "top_max_volume_ratio": {
+          "type": "number",
+          "format": "double"
+        },
+        "top_mean_non_orthogonality_degrees": {
+          "type": "number",
+          "format": "double"
+        },
+        "top_mean_volume_ratio": {
+          "type": "number",
+          "format": "double"
+        },
+        "top_worst_cells": {
+          "description": "The worst faces of the layer top: non-orthogonality, skewness and\nvolume ratio.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorstCell"
+          }
+        },
+        "volume": {
+          "description": "The cells' volume, as a solver computes it.",
+          "type": "number",
+          "format": "double"
+        },
+        "wall_max_non_orthogonality_degrees": {
+          "description": "Over the faces of wall-adjacent cells, as `dual`'s.",
+          "type": "number",
+          "format": "double"
+        },
+        "wall_max_skewness": {
+          "type": "number",
+          "format": "double"
+        },
+        "worst_cells": {
+          "description": "As `mesh`'s; `element` and `neighbour` are 1-based cell numbers in\nthe part's joined block (the layers' tets, the core's tets, the\nprisms, the pyramids).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/WorstCell"
+          }
+        }
+      },
+      "required": [
+        "cells",
+        "faces",
+        "volume",
+        "max_non_orthogonality_degrees",
+        "mean_non_orthogonality_degrees",
+        "max_skewness",
+        "wall_max_non_orthogonality_degrees",
+        "wall_max_skewness",
+        "boundary_max_skewness",
+        "max_flatness_degrees",
+        "max_size_ratio",
+        "top_faces",
+        "top_max_non_orthogonality_degrees",
+        "top_mean_non_orthogonality_degrees",
+        "top_max_skewness",
+        "top_max_volume_ratio",
+        "top_mean_volume_ratio"
+      ]
+    },
     "Kernel": {
       "description": "Volume kernel used by a meshing attempt.",
       "oneOf": [
@@ -1079,6 +1201,17 @@
           "default": 0,
           "minimum": 0
         },
+        "quality": {
+          "description": "The joined mesh's quality, present when the layers joined\n(Milestone 23).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JoinedQuality"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "ramped_faces": {
           "description": "Faces some of whose corners keep fewer layers than they do (a\ncolumn keeps the fewest of the faces around it), so the layers ramp\ndown across them: a `BL_LAYERS_REDUCED` record (`ramp`).",
           "type": "integer",
@@ -1098,7 +1231,7 @@
           "format": "double"
         },
         "steiner_points": {
-          "description": "Steiner points the core's mesh put on its surface over the layers\n(to recover it), and the layer cells split into cones from their\ncentres to take them, so that the join stays face to face.",
+          "description": "Steiner points the core's mesh put on its surface over the layers\n(to recover it), each carried down to the wall in a column of its\nown, and the wall faces whose cells were cut for them, so that the\njoin stays face to face.",
           "type": "integer",
           "format": "uint64",
           "default": 0,
@@ -1525,6 +1658,11 @@
           "description": "The ratio of the sizes (longest edges) of a face's two cells.",
           "type": "string",
           "const": "size_ratio"
+        },
+        {
+          "description": "The ratio of the volumes of a face's two cells (the larger's over\nthe smaller's).",
+          "type": "string",
+          "const": "volume_ratio"
         }
       ]
     },

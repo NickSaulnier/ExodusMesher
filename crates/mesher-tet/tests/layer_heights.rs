@@ -47,15 +47,18 @@ fn without_border() -> HeightParams {
 }
 
 fn run(p: &[Point3], t: &[[u32; 3]], wall: &[bool], asked: f64) -> (Columns, Heights) {
+    run_with(p, t, wall, asked, &without_border())
+}
+
+fn run_with(
+    p: &[Point3],
+    t: &[[u32; 3]],
+    wall: &[bool],
+    asked: f64,
+    params: &HeightParams,
+) -> (Columns, Heights) {
     let c = marching_directions(p, t, wall, &DirectionParams::default());
-    let h = column_heights(
-        p,
-        t,
-        wall,
-        &c,
-        &vec![asked; c.vertices.len()],
-        &without_border(),
-    );
+    let h = column_heights(p, t, wall, &c, &vec![asked; c.vertices.len()], params);
     (c, h)
 }
 
@@ -105,12 +108,12 @@ fn a_narrow_gap_shares_its_width() {
         assert!((h.given[i] - 0.08).abs() < 1e-9, "{}", h.given[i]);
     }
     assert!((h.smallest_ratio() - 0.16).abs() < 1e-9);
-    // The ceiling with layers too: each side takes 0.4 of it.
+    // The ceiling with layers too: each side takes a quarter of it.
     let (c, h) = run(&p, &t, &both, 0.5);
     assert_eq!(c.vertices.len(), 8);
     for i in 0..8 {
         assert_eq!(h.reductions[i], Reduction::FacingLayers);
-        assert!((h.given[i] - 0.04).abs() < 1e-9, "{}", h.given[i]);
+        assert!((h.given[i] - 0.025).abs() < 1e-9, "{}", h.given[i]);
     }
     // Asked for less than fits: as asked.
     let (_, h) = run(&p, &t, &both, 0.01);
@@ -127,7 +130,13 @@ fn converging_columns_stop_before_their_faces_shrink() {
     // h = (2/sqrt(3) - sqrt(1/3)) / (4/3) = 0.4330.
     let (p, t) = prism(&square(), 0, 1.0);
     let wall = vec![true; t.len()];
-    let (c, h) = run(&p, &t, &wall, 0.6);
+    // The diagonals meet across the cube at sqrt(3): a quarter of that is
+    // the same height, so the gap rule is given room here.
+    let roomy = HeightParams {
+        gap_fraction: 0.4,
+        ..without_border()
+    };
+    let (c, h) = run_with(&p, &t, &wall, 0.6, &roomy);
     let expected = (2.0 / 3f64.sqrt() - (1.0 / 3.0f64).sqrt()) / (4.0 / 3.0);
     assert!((expected - 0.4330).abs() < 1e-4);
     for i in 0..c.vertices.len() {

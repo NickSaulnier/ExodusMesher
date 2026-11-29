@@ -711,7 +711,7 @@ pub fn boundary_skewness(
 }
 
 /// Keep `c` in `slot` if it is larger (ties to the lower cells).
-fn keep_larger(slot: &mut Option<WorstAt>, c: WorstAt) {
+pub(crate) fn keep_larger(slot: &mut Option<WorstAt>, c: WorstAt) {
     let worse = match slot {
         None => !c.value.is_nan(),
         Some(w) => {
@@ -728,6 +728,33 @@ fn angle_degrees(a: Point3, b: Point3) -> Option<f64> {
     let (na, nb) = (norm(a), norm(b));
     (na > 0.0 && nb > 0.0)
         .then(|| libm::acos((dot(a, b) / (na * nb)).clamp(-1.0, 1.0)).to_degrees())
+}
+
+/// Interior face `k`'s non-orthogonality (degrees: the angle between its
+/// area vector and the line joining its cells' centres) and skewness (the
+/// distance from its centre to where that line crosses its plane, over the
+/// line's length), as [`quality`] measures them; `None` for a face of no
+/// area or cells with one centre.
+#[must_use]
+pub fn interior_face(faces: &FaceMesh, g: &Geometry, k: usize) -> Option<(f64, f64)> {
+    let (o, n) = (faces.owner[k] as usize, *faces.neighbour.get(k)? as usize);
+    let (co, cn) = (g.cell_centres[o], g.cell_centres[n]);
+    let fc = g.face_centres[k];
+    let s = g.face_areas[k];
+    let d = sub(cn, co);
+    let dd = norm(d);
+    let angle = angle_degrees(d, s)?;
+    if dd.is_nan() || dd <= 0.0 {
+        return None;
+    }
+    let unit = scale(s, 1.0 / norm(s));
+    let skew = if dot(d, unit) > 0.0 {
+        let t = dot(sub(fc, co), unit) / dot(d, unit);
+        norm(sub(fc, add(co, scale(d, t)))) / dd
+    } else {
+        norm(sub(fc, co)) / dd
+    };
+    Some((angle, skew))
 }
 
 /// The quality of the cells of `faces` on `points` with their `geometry`.
@@ -790,24 +817,13 @@ pub fn quality(points: &[Point3], faces: &FaceMesh, geometry: &Geometry) -> Poly
     let (mut sum, mut count) = (0.0f64, 0usize);
     for k in 0..faces.internal() {
         let (o, n) = (faces.owner[k] as usize, faces.neighbour[k] as usize);
-        let (co, cn) = (g.cell_centres[o], g.cell_centres[n]);
         let fc = g.face_centres[k];
-        let s = g.face_areas[k];
-        let d = sub(cn, co);
-        let (Some(angle), true) = (angle_degrees(d, s), norm(d) > 0.0) else {
+        let Some((angle, skew)) = interior_face(faces, g, k) else {
             continue;
         };
         q.max_non_orthogonality_degrees = q.max_non_orthogonality_degrees.max(angle);
         sum += angle;
         count += 1;
-        let unit = scale(s, 1.0 / norm(s));
-        let dd = norm(d);
-        let skew = if dot(d, unit) > 0.0 {
-            let t = dot(sub(fc, co), unit) / dot(d, unit);
-            norm(sub(fc, add(co, scale(d, t)))) / dd
-        } else {
-            norm(sub(fc, co)) / dd
-        };
         q.max_skewness = q.max_skewness.max(skew);
         let at = |value| WorstAt {
             value,

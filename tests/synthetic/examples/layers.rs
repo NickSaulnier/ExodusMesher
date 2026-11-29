@@ -40,6 +40,55 @@ fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
+/// With `LAYERS_BAD=1`: the interior faces of a joined mesh beyond the
+/// limits (non-orthogonality over 70°, skewness over 2), counted by their
+/// two cells' kinds, to stderr.
+fn bad_faces(id: &str, part: &str, cells: &Joined, first_new: usize) {
+    use mesher_core::dual;
+    use mesher_core::mesh::VolumeMesh;
+    let mesh = VolumeMesh {
+        points: cells.points.clone(),
+        blocks: vec![cells.block("part")],
+        side_sets: Vec::new(),
+    };
+    let faces = mesh.faces().unwrap();
+    let g = dual::geometry(&mesh.points, &faces);
+    let kind = |e: usize| {
+        if e < cells.layer_tets {
+            "lt"
+        } else if e < cells.tets.len() {
+            "ct"
+        } else if e < cells.tets.len() + cells.wedges.len() {
+            let w = cells.wedges[e - cells.tets.len()];
+            if w.iter().any(|&v| v as usize >= first_new) {
+                "pc"
+            } else {
+                "pr"
+            }
+        } else {
+            "py"
+        }
+    };
+    let mut counts: std::collections::BTreeMap<String, [usize; 2]> = Default::default();
+    for k in 0..faces.internal() {
+        let Some((angle, skew)) = dual::interior_face(&faces, &g, k) else {
+            continue;
+        };
+        let (o, n) = (faces.owner[k] as usize, faces.neighbour[k] as usize);
+        let mut pair = [kind(o), kind(n)];
+        pair.sort_unstable();
+        let c = counts.entry(pair.join("/")).or_default();
+        c[0] += usize::from(angle > 70.0);
+        c[1] += usize::from(skew > 2.0);
+    }
+    let text: Vec<String> = counts
+        .iter()
+        .filter(|(_, c)| c[0] + c[1] > 0)
+        .map(|(k, c)| format!("{k}:{}/{}", c[0], c[1]))
+        .collect();
+    eprintln!("bad {id} {part} {}", text.join(" "));
+}
+
 fn main() {
     let layers: u32 = env("LAYERS_N", 5);
     let growth: f64 = env("LAYERS_GROWTH", 1.2);
@@ -47,7 +96,7 @@ fn main() {
     let out = std::env::var_os("LAYERS_OUT");
     let join = std::env::var_os("LAYERS_JOIN").is_some_and(|v| v == "1");
     println!(
-        "model\tpart\tfaces\tcolumns\tborder\tcorners\tworst_lean\treduced\tsmallest_ratio\tprisms\tfull\tfewer\tstopped\tlowered\tpyramids\tcore_faces\treduced_records\tcollision_records\tjoined\tcore_tets\tsteiner\tconed\tpyramids_tets\tjoin_records\tseconds"
+        "model\tpart\tfaces\tcolumns\tborder\tcorners\tworst_lean\treduced\tsmallest_ratio\tprisms\tfull\tfewer\tstopped\tlowered\tpyramids\tcore_faces\treduced_records\tcollision_records\tjoined\tcore_tets\tsteiner\tconed\tpyramids_tets\tjoin_records\tinverted_records\tmax_non_orth\tmean_non_orth\tmax_skew\tboundary_skew\tsize_ratio\ttop_non_orth\ttop_skew\ttop_max_volume_ratio\ttop_mean_volume_ratio\tworst_at\tquality_records\tseconds"
     );
     for arg in std::env::args().skip(1) {
         let path = Path::new(&arg);
@@ -120,19 +169,75 @@ fn main() {
             };
             let seconds = start.elapsed().as_secs_f64();
             if std::env::var_os("LAYERS_DEBUG").is_some() {
-                for x in records
-                    .records()
-                    .iter()
-                    .filter(|x| x.code == DefectCode::BlJoinFailed)
-                {
+                for x in records.records().iter().filter(|x| {
+                    matches!(
+                        x.code,
+                        DefectCode::BlJoinFailed | DefectCode::BlInvertedPrism
+                    )
+                }) {
                     eprintln!("{id}: {:?}", x.measured);
                 }
             }
             let s = &m.summary;
             let count =
                 |code: DefectCode| records.records().iter().filter(|x| x.code == code).count();
+            let quality = s.quality.as_ref().map_or_else(
+                || "-\t-\t-\t-\t-\t-\t-\t-\t-".to_owned(),
+                |q| {
+                    format!(
+                        "{:.1}\t{:.1}\t{:.2}\t{:.2}\t{:.2}\t{:.1}\t{:.2}\t{:.1}\t{:.2}",
+                        q.max_non_orthogonality_degrees,
+                        q.mean_non_orthogonality_degrees,
+                        q.max_skewness,
+                        q.boundary_max_skewness,
+                        q.max_size_ratio,
+                        q.top_max_non_orthogonality_degrees,
+                        q.top_max_skewness,
+                        q.top_max_volume_ratio,
+                        q.top_mean_volume_ratio,
+                    )
+                },
+            );
+            // Where the worst faces are: each side's kind of cell (`lt` a tet
+            // in the layers, `ct` a core tet, `pr` a prism, `py` a pyramid).
+            let kind = |e: u64| {
+                let e = e as usize - 1;
+                if e < cells.layer_tets {
+                    "lt"
+                } else if e < cells.tets.len() {
+                    "ct"
+                } else if e < cells.tets.len() + cells.wedges.len() {
+                    "pr"
+                } else {
+                    "py"
+                }
+            };
+            let at = s.quality.as_ref().map_or_else(String::new, |q| {
+                q.worst_cells
+                    .iter()
+                    .filter(|w| !w.wall)
+                    .map(|w| {
+                        format!(
+                            "{:?}:{}/{}",
+                            w.measure,
+                            kind(w.element),
+                            w.neighbour.map_or("-", kind)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+            let quality = format!("{quality}\t{at}");
+            if std::env::var_os("LAYERS_BAD").is_some() && s.joined {
+                bad_faces(&id, &r.name, &cells, m.core.points.len());
+            }
+            let quality_records = records
+                .records()
+                .iter()
+                .filter(|x| matches!(x.code, DefectCode::VolLowQuality | DefectCode::VolGradation))
+                .count();
             println!(
-                "{id}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\t{seconds:.2}",
+                "{id}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\t{}\t{quality}\t{quality_records}\t{seconds:.2}",
                 r.name,
                 s.faces,
                 s.vertices,
@@ -157,6 +262,7 @@ fn main() {
                 s.pyramids,
                 s.layer_tets,
                 count(DefectCode::BlJoinFailed),
+                count(DefectCode::BlInvertedPrism),
             );
             built.push((r.part as u32 + 1, m, cells));
         }

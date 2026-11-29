@@ -109,6 +109,7 @@ defect_codes! {
     BlLayersReduced = "BL_LAYERS_REDUCED", Warning, "Boundary layers are thinner than asked where they do not fit";
     BlCollision = "BL_COLLISION", Warning, "A boundary layer would collide or invert, so its face stops below it";
     BlJoinFailed = "BL_JOIN_FAILED", Warning, "Boundary layers could not be joined to the tet core where they were built";
+    BlInvertedPrism = "BL_INVERTED_PRISM", Warning, "A cell of the joined boundary layers is inverted, so the part keeps no layers";
     MeshRecoveryFailed = "MESH_RECOVERY_FAILED", Error, "Constrained Delaunay could not recover a facet";
     MeshBudgetExceeded = "MESH_BUDGET_EXCEEDED", Error, "Steiner-point or element budget hit";
     GeoCapacityExceeded = "GEO_CAPACITY_EXCEEDED", Fatal, "Part too large for 32-bit vertex and face indices";
@@ -1032,15 +1033,67 @@ pub struct LayersSummary {
     #[serde(default)]
     pub core_tets: u64,
     /// Steiner points the core's mesh put on its surface over the layers
-    /// (to recover it), and the layer cells split into cones from their
-    /// centres to take them, so that the join stays face to face.
+    /// (to recover it), each carried down to the wall in a column of its
+    /// own, and the wall faces whose cells were cut for them, so that the
+    /// join stays face to face.
     #[serde(default)]
     pub steiner_points: u64,
     #[serde(default)]
     pub coned_cells: u64,
+    /// The joined mesh's quality, present when the layers joined
+    /// (Milestone 23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<JoinedQuality>,
     /// Each control that covers some of the part's faces, in the order
     /// listed.
     pub controls: Vec<LayerPatch>,
+}
+
+/// The quality of a part's layers joined to its tet core (Milestone 23),
+/// measured as `dual`'s, on the centres a solver computes, over every cell
+/// (the layers' prisms, pyramids and tets, and the core's tets); a cell's
+/// size is its longest edge, as for `mesh`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct JoinedQuality {
+    pub cells: u64,
+    pub faces: u64,
+    /// The cells' volume, as a solver computes it.
+    pub volume: f64,
+    /// As `mesh`'s, on interior faces.
+    pub max_non_orthogonality_degrees: f64,
+    pub mean_non_orthogonality_degrees: f64,
+    pub max_skewness: f64,
+    /// Over the faces of wall-adjacent cells, as `dual`'s.
+    pub wall_max_non_orthogonality_degrees: f64,
+    pub wall_max_skewness: f64,
+    /// The largest skewness of a boundary face as `checkMesh` reports it,
+    /// as `dual`'s.
+    pub boundary_max_skewness: f64,
+    /// The largest angle between a face's triangles (about its nodes'
+    /// average) and the face: 0 when every quad is planar.
+    pub max_flatness_degrees: f64,
+    /// Largest ratio between face neighbours' longest edges, against
+    /// `VOL_GRADATION`'s limit.
+    pub max_size_ratio: f64,
+    /// The layer top: the faces between a cell in the layers and a core
+    /// tet, their non-orthogonality (largest and mean), skewness, and the
+    /// volume jump across them (the larger cell's volume over the
+    /// smaller's, largest and mean).
+    pub top_faces: u64,
+    pub top_max_non_orthogonality_degrees: f64,
+    pub top_mean_non_orthogonality_degrees: f64,
+    pub top_max_skewness: f64,
+    pub top_max_volume_ratio: f64,
+    pub top_mean_volume_ratio: f64,
+    /// As `mesh`'s; `element` and `neighbour` are 1-based cell numbers in
+    /// the part's joined block (the layers' tets, the core's tets, the
+    /// prisms, the pyramids).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worst_cells: Vec<WorstCell>,
+    /// The worst faces of the layer top: non-orthogonality, skewness and
+    /// volume ratio.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_worst_cells: Vec<WorstCell>,
 }
 
 /// What one layer control asks of a part's faces.
@@ -1209,6 +1262,9 @@ pub enum QualityMeasure {
     Skewness,
     /// The ratio of the sizes (longest edges) of a face's two cells.
     SizeRatio,
+    /// The ratio of the volumes of a face's two cells (the larger's over
+    /// the smaller's).
+    VolumeRatio,
 }
 
 /// The worst cell or face for one measure.

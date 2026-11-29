@@ -478,6 +478,17 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
     // one side only would be boundary twice over).
     let joined = pj.joined.as_ref().expect("the layers join the core");
     assert!(s.joined && s.core_tets > 0, "{s:?}");
+    // The gate (stage 4): every cell valid as a solver computes it, its
+    // quality measured, the layer top between the layers and the core.
+    let q = s.quality.as_ref().expect("the joined mesh's quality");
+    assert!(q.top_faces > 0 && q.top_mean_volume_ratio >= 1.0, "{q:?}");
+    assert!(
+        log.records()
+            .iter()
+            .all(|r| r.code != DefectCode::BlInvertedPrism),
+        "{:?}",
+        log.records()
+    );
     let mesh = VolumeMesh {
         points: joined.points.clone(),
         blocks: vec![joined.block("part")],
@@ -540,7 +551,7 @@ fn an_l_shaped_duct() {
 #[test]
 fn a_narrow_channel() {
     // Two unit chambers joined by a channel 1 long and 0.05 wide: its walls
-    // face each other, so each side takes at most 0.4 of the gap.
+    // face each other, so each side takes at most a quarter of the gap.
     let poly = [
         [0.0, 0.0],
         [1.0, 0.0],
@@ -558,8 +569,8 @@ fn a_narrow_channel() {
     let (scene, _) = extruded("channel", &poly);
     let s = check(&scene, &walls(5, 0.005));
     assert!(s.reduced_columns > 0, "{s:?}");
-    // 0.4 of 0.05 at most in the channel, of 0.0372 asked.
-    assert!(s.smallest_height_ratio <= 0.02 / 0.037_2 + 1e-9, "{s:?}");
+    // A quarter of 0.05 at most in the channel, of 0.0372 asked.
+    assert!(s.smallest_height_ratio <= 0.0125 / 0.037_2 + 1e-9, "{s:?}");
     eprintln!("channel: {s:?}");
 }
 

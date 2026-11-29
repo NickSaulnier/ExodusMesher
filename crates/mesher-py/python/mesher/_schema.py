@@ -26,6 +26,7 @@ __all__ = [
     "InputInfo",
     "InputStats",
     "JobConfig",
+    "JoinedQuality",
     "Kernel",
     "KernelChoice",
     "LayerControl",
@@ -215,6 +216,8 @@ class DefectCode(str, Enum):
     BL_COLLISION = "BL_COLLISION"
     #: Boundary layers could not be joined to the tet core where they were built
     BL_JOIN_FAILED = "BL_JOIN_FAILED"
+    #: A cell of the joined boundary layers is inverted, so the part keeps no layers
+    BL_INVERTED_PRISM = "BL_INVERTED_PRISM"
     #: Constrained Delaunay could not recover a facet
     MESH_RECOVERY_FAILED = "MESH_RECOVERY_FAILED"
     #: Steiner-point or element budget hit
@@ -556,6 +559,101 @@ class JobConfig:
         )
 
 
+@dataclass(frozen=True)
+class JoinedQuality:
+    """The quality of a part's layers joined to its tet core (Milestone 23),
+    measured as `dual`'s, on the centres a solver computes, over every cell
+    (the layers' prisms, pyramids and tets, and the core's tets); a cell's
+    size is its longest edge, as for `mesh`.
+    """
+
+    boundary_max_skewness: float
+    """The largest skewness of a boundary face as `checkMesh` reports it,
+    as `dual`'s.
+    """
+
+    cells: int
+
+    faces: int
+
+    max_flatness_degrees: float
+    """The largest angle between a face's triangles (about its nodes'
+    average) and the face: 0 when every quad is planar.
+    """
+
+    max_non_orthogonality_degrees: float
+    """As `mesh`'s, on interior faces."""
+
+    max_size_ratio: float
+    """Largest ratio between face neighbours' longest edges, against
+    `VOL_GRADATION`'s limit.
+    """
+
+    max_skewness: float
+
+    mean_non_orthogonality_degrees: float
+
+    top_faces: int
+    """The layer top: the faces between a cell in the layers and a core
+    tet, their non-orthogonality (largest and mean), skewness, and the
+    volume jump across them (the larger cell's volume over the
+    smaller's, largest and mean).
+    """
+
+    top_max_non_orthogonality_degrees: float
+
+    top_max_skewness: float
+
+    top_max_volume_ratio: float
+
+    top_mean_non_orthogonality_degrees: float
+
+    top_mean_volume_ratio: float
+
+    volume: float
+    """The cells' volume, as a solver computes it."""
+
+    wall_max_non_orthogonality_degrees: float
+    """Over the faces of wall-adjacent cells, as `dual`'s."""
+
+    wall_max_skewness: float
+
+    top_worst_cells: Tuple[WorstCell, ...] = ()
+    """The worst faces of the layer top: non-orthogonality, skewness and
+    volume ratio.
+    """
+
+    worst_cells: Tuple[WorstCell, ...] = ()
+    """As `mesh`'s; `element` and `neighbour` are 1-based cell numbers in
+    the part's joined block (the layers' tets, the core's tets, the
+    prisms, the pyramids).
+    """
+
+    @classmethod
+    def _parse(cls, v: Mapping[str, Any]) -> JoinedQuality:
+        return cls(
+            boundary_max_skewness=float(v["boundary_max_skewness"]),
+            cells=v["cells"],
+            faces=v["faces"],
+            max_flatness_degrees=float(v["max_flatness_degrees"]),
+            max_non_orthogonality_degrees=float(v["max_non_orthogonality_degrees"]),
+            max_size_ratio=float(v["max_size_ratio"]),
+            max_skewness=float(v["max_skewness"]),
+            mean_non_orthogonality_degrees=float(v["mean_non_orthogonality_degrees"]),
+            top_faces=v["top_faces"],
+            top_max_non_orthogonality_degrees=float(v["top_max_non_orthogonality_degrees"]),
+            top_max_skewness=float(v["top_max_skewness"]),
+            top_max_volume_ratio=float(v["top_max_volume_ratio"]),
+            top_mean_non_orthogonality_degrees=float(v["top_mean_non_orthogonality_degrees"]),
+            top_mean_volume_ratio=float(v["top_mean_volume_ratio"]),
+            volume=float(v["volume"]),
+            wall_max_non_orthogonality_degrees=float(v["wall_max_non_orthogonality_degrees"]),
+            wall_max_skewness=float(v["wall_max_skewness"]),
+            top_worst_cells=(tuple(WorstCell._parse(e0) for e0 in v["top_worst_cells"])) if "top_worst_cells" in v else (),
+            worst_cells=(tuple(WorstCell._parse(e0) for e0 in v["worst_cells"])) if "worst_cells" in v else (),
+        )
+
+
 class Kernel(str, Enum):
     """Volume kernel used by a meshing attempt."""
 
@@ -762,6 +860,11 @@ class LayersSummary:
     different layers (above its lowest corner).
     """
 
+    quality: Optional[JoinedQuality] = None
+    """The joined mesh's quality, present when the layers joined
+    (Milestone 23).
+    """
+
     ramped_faces: int = 0
     """Faces some of whose corners keep fewer layers than they do (a
     column keeps the fewest of the faces around it), so the layers ramp
@@ -770,8 +873,9 @@ class LayersSummary:
 
     steiner_points: int = 0
     """Steiner points the core's mesh put on its surface over the layers
-    (to recover it), and the layer cells split into cones from their
-    centres to take them, so that the join stays face to face.
+    (to recover it), each carried down to the wall in a column of its
+    own, and the wall faces whose cells were cut for them, so that the
+    join stays face to face.
     """
 
     @classmethod
@@ -797,6 +901,7 @@ class LayersSummary:
             layer_tets=v.get("layer_tets", 0),
             lowered_faces=v.get("lowered_faces", 0),
             pyramids=v.get("pyramids", 0),
+            quality=(None if v["quality"] is None else JoinedQuality._parse(v["quality"])) if "quality" in v else None,
             ramped_faces=v.get("ramped_faces", 0),
             steiner_points=v.get("steiner_points", 0),
         )
@@ -1055,6 +1160,9 @@ class QualityMeasure(str, Enum):
     SKEWNESS = "skewness"
     #: The ratio of the sizes (longest edges) of a face's two cells.
     SIZE_RATIO = "size_ratio"
+    #: The ratio of the volumes of a face's two cells (the larger's over
+    #: the smaller's).
+    VOLUME_RATIO = "volume_ratio"
 
 
 @dataclass(frozen=True)

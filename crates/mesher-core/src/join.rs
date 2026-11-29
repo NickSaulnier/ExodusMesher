@@ -1,4 +1,4 @@
-//! The boundary layers joined to the tet core (Milestone 23, stage 3).
+//! The boundary layers joined to the tet core (Milestone 23, stages 3 and 4).
 //!
 //! A part with layer controls grows its layers from its surface remeshed at
 //! the element size (`volume::remeshed_surface`; the repaired surface when
@@ -7,21 +7,26 @@
 //! core from that surface with the conformal kernel, each of its triangles
 //! its own facet so that none is retriangulated. Improvement never touches
 //! the boundary, and grading here splits no boundary edge, so the core's
-//! boundary stays the core's surface exactly: its tets meet the prisms' tops
-//! and the pyramids' sides face to face, and the cells together are one
+//! boundary stays the core's surface but for the points recovery adds: its
+//! tets meet the layers' cells face to face, and the cells together are one
 //! conformal mesh of the part.
 //!
-//! Where the kernel splits a triangle over the layers (a top or a pyramid's
-//! side: a Steiner point the recovery needed), the wall faces under it keep
-//! a layer fewer and the core is meshed again, at most `MAX_ATTEMPTS` times;
-//! where the kernel fails, or the join is not a valid conformal mesh, the
-//! part keeps no layers. Each is a `BL_JOIN_FAILED` warning. A triangle the
-//! kernel splits on the part's own surface (the faces beside the walls, a
-//! wall face with no layers) is the surface's, as in any mesh.
+//! A Steiner point the kernel puts on a top over the layers is carried down
+//! to the wall in a column of its own, and the cells of each wall face it
+//! splits are made again over the kernel's pieces ([`join`]). Where the
+//! kernel fails, or the join is not a valid conformal mesh, the part keeps
+//! no layers: a `BL_JOIN_FAILED` warning, or `BL_INVERTED_PRISM` for a cell
+//! inverted. A triangle the kernel splits on the part's own surface (the
+//! faces beside the walls, a wall face with no layers) is the surface's, as
+//! in any mesh.
 //!
 //! The joined mesh is checked: every cell valid by exact orientation
 //! (`mesh::Cell::is_valid`), every face on at most two cells
-//! (`VolumeMesh::faces`), and its volume the surface's. Deterministic.
+//! (`VolumeMesh::faces`), and its volume the surface's; then gated as a
+//! finite-volume solver sees it ([`gate`]): every cell valid on the centres
+//! a solver computes, and its quality (with the layer top's, and the volume
+//! jump across it) measured, warned on beyond the tets' limits.
+//! Deterministic.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,11 +34,16 @@ use mesher_geom::{Aabb, Point3};
 use mesher_tet::layer_core::{CoreFace, CoreSurface};
 use mesher_tet::{ConformingParams, GradeParams, ImproveParams, conforming_mesh, grade, improve};
 
+use mesher_tet::quality::WorstAt;
+
+use crate::dual;
 use crate::layers::{Layers, PartLayerMesh, face_controls, part_layer_mesh};
-use crate::mesh::{Block, Cell, VolumeMesh, cell_volume};
+use crate::mesh::{Block, Cell, CellType, MeshProblem, VolumeMesh, cell_volume};
 use crate::model::SurfaceModel;
 use crate::repair::RepairedPart;
-use crate::report::{DefectCode, JobConfig, Record, RecordLog, Stage};
+use crate::report::{
+    DefectCode, JobConfig, JoinedQuality, QualityMeasure, Record, RecordLog, Stage, WorstCell,
+};
 use crate::volume::{MAX_SIZE_RATIO, remeshed_surface, size_field};
 
 /// A part's layers and core, joined.
@@ -104,6 +114,25 @@ pub enum JoinFailure {
     Kernel(String),
     /// The joined cells are not a valid conformal mesh.
     Invalid(String),
+    /// A cell is inverted: by exact orientation of its corners, or (`solver`)
+    /// as a finite-volume solver computes it (a face pyramid on its centre
+    /// not positive, `dual::check`). The cell's type and centre, and how
+    /// many there are.
+    Inverted {
+        kind: CellType,
+        point: Point3,
+        cells: usize,
+        solver: bool,
+    },
+}
+
+/// The centroid of `cell`'s nodes.
+fn centroid(points: &[Point3], cell: &Cell) -> Point3 {
+    let nodes = cell.nodes();
+    let sum = nodes.iter().fold([0.0; 3], |s, &v| {
+        mesher_geom::vec3::add(s, points.get(v as usize).copied().unwrap_or([0.0; 3]))
+    });
+    mesher_geom::vec3::scale(sum, 1.0 / nodes.len().max(1) as f64)
 }
 
 /// A part's layers, from the surface they grew on, and the joined mesh.
@@ -153,11 +182,14 @@ pub fn join(
     let size = size_field(model, &core_part, h, config).filter(|f| !f.is_uniform());
     let params = ConformingParams {
         groups: (0..n).collect(),
-        side_sets: vec![u32::MAX; n as usize],
+        // Each triangle its own side set too, so that no rounding sliver
+        // is flattened across one's edge (its pieces stay inside it).
+        side_sets: Vec::new(),
         size: size.map(std::sync::Arc::new),
-        // Refinement splits no boundary piece: the core's surface is the
-        // layers', so only recovery may split it.
-        min_boundary_size: f64::INFINITY,
+        // Refinement splits no boundary piece (the core's surface is the
+        // layers', so only recovery may split it), but refines the interior
+        // for quality as any mesh's.
+        split_boundary: false,
         ..ConformingParams::with_size(h)
     };
     let m = conforming_mesh(&core_part.points, &core_part.faces, &params)
@@ -290,9 +322,19 @@ fn carry(
                 shared
             }
             _ => {
+                let shared: BTreeSet<u32> = tris
+                    .iter()
+                    .flat_map(|&t| surface.faces[t])
+                    .filter(|v| tris.iter().all(|&t| surface.faces[t].contains(v)))
+                    .collect();
                 return Err(JoinFailure::Invalid(format!(
-                    "a Steiner point on {} tops",
-                    tris.len()
+                    "a Steiner point on {} tops ({:?}, sharing vertices {shared:?}; at {:?}; their triangles {:?})",
+                    tris.len(),
+                    tris,
+                    all[sp as usize],
+                    tris.iter()
+                        .map(|&t| core.triangles[t].map(|v| all[v as usize]))
+                        .collect::<Vec<_>>()
                 )));
             }
         };
@@ -454,10 +496,12 @@ fn carry(
                     }
                 };
                 if cell.is_valid(all) != Some(true) {
-                    return Err(JoinFailure::Invalid(format!(
-                        "a {:?} under a split top is not valid",
-                        cell.kind()
-                    )));
+                    return Err(JoinFailure::Inverted {
+                        kind: cell.kind(),
+                        point: centroid(all, &cell),
+                        cells: 1,
+                        solver: false,
+                    });
                 }
                 match cell {
                     Cell::Wedge(c) => {
@@ -490,7 +534,23 @@ fn check(surface: &RepairedPart, joined: &Joined) -> Result<(), JoinFailure> {
         blocks: vec![joined.block("part")],
         side_sets: Vec::new(),
     };
-    if let Some(problem) = mesh.validate(1).first() {
+    let problems = mesh.validate(usize::MAX);
+    let inverted: Vec<u32> = problems
+        .iter()
+        .filter_map(|p| match p {
+            MeshProblem::NotPositive { element } => Some(*element),
+            _ => None,
+        })
+        .collect();
+    if let Some(cell) = inverted.first().and_then(|&e| mesh.element(e)) {
+        return Err(JoinFailure::Inverted {
+            kind: cell.kind(),
+            point: centroid(&mesh.points, &cell),
+            cells: inverted.len(),
+            solver: false,
+        });
+    }
+    if let Some(problem) = problems.first() {
         return Err(JoinFailure::Invalid(format!("{problem:?}")));
     }
     mesh.faces()
@@ -509,6 +569,117 @@ fn check(surface: &RepairedPart, joined: &Joined) -> Result<(), JoinFailure> {
     Ok(())
 }
 
+/// The joined mesh's quality as a finite-volume solver sees it (stage 4):
+/// through its face view, on the centres a solver computes
+/// ([`dual::geometry`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JoinQuality {
+    /// Closure and face pyramids ([`dual::check`]).
+    pub check: dual::CellCheck,
+    /// Non-orthogonality, skewness (interior, at the wall, on the boundary
+    /// as `checkMesh` measures it) and flatness over every face
+    /// ([`dual::quality`]; its size ratio, by volumes, is not used).
+    pub quality: dual::PolyQuality,
+    /// The largest ratio of face neighbours' longest edges (as the tets'
+    /// gate measures gradation: a thin prism's longest edge is along the
+    /// wall, so the layers' flatness is no jump), located.
+    pub max_size_ratio: f64,
+    pub worst_size_ratio: Option<WorstAt>,
+    /// The layer top: the faces between a cell in the layers and a core tet.
+    pub top_faces: usize,
+    pub top_max_non_orthogonality_degrees: f64,
+    pub top_mean_non_orthogonality_degrees: f64,
+    pub top_max_skewness: f64,
+    /// The volume jump across it: the larger cell's volume over the
+    /// smaller's, the largest and the mean.
+    pub top_max_volume_ratio: f64,
+    pub top_mean_volume_ratio: f64,
+    pub top_worst_non_orthogonality: Option<WorstAt>,
+    pub top_worst_skewness: Option<WorstAt>,
+    pub top_worst_volume_ratio: Option<WorstAt>,
+}
+
+/// Measure `joined` (a mesh [`join`] made). Cells are numbered as in
+/// [`Joined::block`]: the layers' tets, the core's, the prisms, the
+/// pyramids.
+///
+/// # Errors
+/// A face shared by more than two cells: a bug, as [`join`] checks it.
+pub fn quality(joined: &Joined) -> Result<JoinQuality, MeshProblem> {
+    let mesh = VolumeMesh {
+        points: joined.points.clone(),
+        blocks: vec![joined.block("part")],
+        side_sets: Vec::new(),
+    };
+    let faces = mesh.faces()?;
+    let points = &mesh.points;
+    let g = dual::geometry(points, &faces);
+    let mut out = JoinQuality {
+        check: dual::check(points, &faces, &g),
+        quality: dual::quality(points, &faces, &g),
+        ..JoinQuality::default()
+    };
+    // Each cell's longest edge, over its faces' edges.
+    let mut longest = vec![0.0f64; faces.cells];
+    for (k, face) in faces.faces.iter().enumerate() {
+        let mut most = 0.0f64;
+        for (i, &u) in face.iter().enumerate() {
+            let w = face[(i + 1) % face.len()];
+            let d = mesher_geom::vec3::sub(points[u as usize], points[w as usize]);
+            most = most.max(mesher_geom::vec3::dot(d, d).sqrt());
+        }
+        longest[faces.owner[k] as usize] = longest[faces.owner[k] as usize].max(most);
+        if let Some(&n) = faces.neighbour.get(k) {
+            longest[n as usize] = longest[n as usize].max(most);
+        }
+    }
+    let core = joined.layer_tets..joined.tets.len();
+    let (mut angles, mut measured, mut ratios, mut jumps) = (0.0f64, 0usize, 0.0f64, 0usize);
+    for k in 0..faces.internal() {
+        let (o, n) = (faces.owner[k] as usize, faces.neighbour[k] as usize);
+        let at = |value| WorstAt {
+            value,
+            tet: o,
+            neighbour: Some(n),
+            point: g.face_centres[k],
+        };
+        let (lo, ln) = (longest[o], longest[n]);
+        if lo > 0.0 && ln > 0.0 {
+            let ratio = (lo.max(ln) / lo.min(ln)).min(f64::MAX);
+            out.max_size_ratio = out.max_size_ratio.max(ratio);
+            dual::keep_larger(&mut out.worst_size_ratio, at(ratio));
+        }
+        if core.contains(&o) == core.contains(&n) {
+            continue;
+        }
+        out.top_faces += 1;
+        if let Some((angle, skew)) = dual::interior_face(&faces, &g, k) {
+            out.top_max_non_orthogonality_degrees =
+                out.top_max_non_orthogonality_degrees.max(angle);
+            out.top_max_skewness = out.top_max_skewness.max(skew);
+            angles += angle;
+            measured += 1;
+            dual::keep_larger(&mut out.top_worst_non_orthogonality, at(angle));
+            dual::keep_larger(&mut out.top_worst_skewness, at(skew));
+        }
+        let (vo, vn) = (g.cell_volumes[o], g.cell_volumes[n]);
+        if vo > 0.0 && vn > 0.0 {
+            let ratio = (vo.max(vn) / vo.min(vn)).min(f64::MAX);
+            out.top_max_volume_ratio = out.top_max_volume_ratio.max(ratio);
+            ratios += ratio;
+            jumps += 1;
+            dual::keep_larger(&mut out.top_worst_volume_ratio, at(ratio));
+        }
+    }
+    if measured > 0 {
+        out.top_mean_non_orthogonality_degrees = angles / measured as f64;
+    }
+    if jumps > 0 {
+        out.top_mean_volume_ratio = ratios / jumps as f64;
+    }
+    Ok(out)
+}
+
 /// The volume a closed surface oriented out of it encloses.
 fn enclosed(points: &[Point3], faces: &[[u32; 3]]) -> f64 {
     faces
@@ -520,9 +691,211 @@ fn enclosed(points: &[Point3], faces: &[[u32; 3]]) -> f64 {
         .sum()
 }
 
+/// The record of a join that failed on part `name`: `BL_INVERTED_PRISM` for
+/// an inverted cell (located at its centre), else `BL_JOIN_FAILED`.
+#[must_use]
+pub fn failure_record(name: &str, failure: &JoinFailure) -> Record {
+    let failed = |cause: &str, reason: &str| {
+        Record::new(DefectCode::BlJoinFailed, Stage::VolumeMesh)
+            .part(name)
+            .measured("cause", cause)
+            .measured("reason", reason)
+            .hint("the layers could not be joined to the tet core: the part keeps no layers")
+    };
+    match failure {
+        JoinFailure::Kernel(e) => failed("core_mesh", e),
+        JoinFailure::Invalid(e) => failed("invalid", e),
+        JoinFailure::Inverted {
+            kind,
+            point,
+            cells,
+            solver,
+        } => {
+            let (stage, cause, hint) = if *solver {
+                (
+                    Stage::VolumeGate,
+                    "solver_geometry",
+                    "a cell of the joined mesh has a face whose pyramid on the cell's centre, as a finite-volume solver computes it, is not positive (located: the first, at its nodes' centroid); a solver would reject it, so the part keeps no layers",
+                )
+            } else {
+                (
+                    Stage::VolumeMesh,
+                    "orientation",
+                    "a cell of the joined mesh is inverted or flat by exact orientation of its corners (located: the first, at its nodes' centroid); the part keeps no layers",
+                )
+            };
+            Record::new(DefectCode::BlInvertedPrism, stage)
+                .part(name)
+                .measured("cause", cause)
+                .measured(
+                    "cell_type",
+                    match kind {
+                        CellType::Tetrahedron => "tet",
+                        CellType::Wedge => "prism",
+                        CellType::Pyramid => "pyramid",
+                    },
+                )
+                .measured("cells", *cells as u64)
+                .threshold("cells", 0u64)
+                .point(*point)
+                .hint(hint)
+        }
+    }
+}
+
+/// The volume gate on a joined mesh (Milestone 23, stage 4): its cells as a
+/// finite-volume solver computes them ([`quality`]). A cell a solver would
+/// see inverted fails the join ([`JoinFailure::Inverted`], `solver`);
+/// quality beyond the tets' limits is `VOL_LOW_QUALITY` and `VOL_GRADATION`
+/// (with `cells` `layers`), located, as for tets. The summary of the mesh's
+/// quality.
+///
+/// # Errors
+/// The [`JoinFailure`].
+pub fn gate(
+    name: &str,
+    joined: &Joined,
+    log: &mut RecordLog,
+) -> Result<JoinedQuality, JoinFailure> {
+    use crate::volume::{MAX_BOUNDARY_SKEWNESS, MAX_NON_ORTHOGONALITY_DEGREES, MAX_SKEWNESS};
+    let q = quality(joined).map_err(|e| JoinFailure::Invalid(format!("{e:?}")))?;
+    let c = &q.check;
+    if !c.valid() {
+        let first = c.inverted_pyramids.0.first().or(c.open.0.first()).copied();
+        let cell = first.and_then(|e| joined.block("part").cells().nth(e as usize));
+        let (kind, point) = cell.map_or((CellType::Tetrahedron, [0.0; 3]), |cell| {
+            (cell.kind(), centroid(&joined.points, &cell))
+        });
+        return Err(JoinFailure::Inverted {
+            kind,
+            point,
+            cells: c.inverted_pyramids.1 + c.open.1,
+            solver: true,
+        });
+    }
+    let p = &q.quality;
+    let record = |code| {
+        Record::new(code, Stage::VolumeGate)
+            .part(name)
+            .measured("cells", "layers")
+    };
+    let located = |rec: Record, w: Option<WorstAt>| match w {
+        Some(w) => {
+            let rec = rec.measured("cell", w.tet as u64 + 1).point(w.point);
+            match w.neighbour {
+                Some(n) => rec.measured("neighbour", n as u64 + 1),
+                None => rec,
+            }
+        }
+        None => rec,
+    };
+    if p.max_non_orthogonality_degrees > MAX_NON_ORTHOGONALITY_DEGREES {
+        log.push(located(
+            record(DefectCode::VolLowQuality)
+                .measured("max_non_orthogonality_degrees", p.max_non_orthogonality_degrees)
+                .threshold("max_non_orthogonality_degrees", MAX_NON_ORTHOGONALITY_DEGREES)
+                .hint("faces of the joined mesh whose normal is far from the line joining their cells' centres (located: the worst); a solver needs strong non-orthogonal correction there"),
+            p.worst_non_orthogonality,
+        ));
+    }
+    if p.max_skewness > MAX_SKEWNESS {
+        log.push(located(
+            record(DefectCode::VolLowQuality)
+                .measured("max_skewness", p.max_skewness)
+                .threshold("max_skewness", MAX_SKEWNESS)
+                .hint("faces of the joined mesh whose centre is far from where the line joining their cells' centres crosses them (located: the worst); interpolation to the face loses accuracy there"),
+            p.worst_skewness,
+        ));
+    }
+    if p.boundary_max_skewness > MAX_BOUNDARY_SKEWNESS {
+        log.push(located(
+            record(DefectCode::VolLowQuality)
+                .measured("boundary_max_skewness", p.boundary_max_skewness)
+                .threshold("boundary_max_skewness", MAX_BOUNDARY_SKEWNESS)
+                .hint("a boundary face whose centre is far off to the side of its cell's centre, as checkMesh measures skewness at the wall (located: the worst); checkMesh fails the mesh on skewness"),
+            p.boundary_worst_skewness,
+        ));
+    }
+    if q.max_size_ratio > MAX_SIZE_RATIO {
+        log.push(located(
+            record(DefectCode::VolGradation)
+                .measured("max_size_ratio", q.max_size_ratio)
+                .threshold("max_size_ratio", MAX_SIZE_RATIO)
+                .hint("a small cell of the joined mesh meets a much larger one across a face, by their longest edges (located: the worst)"),
+            q.worst_size_ratio,
+        ));
+    }
+    Ok(summary(&q))
+}
+
+/// The report's summary of a joined mesh's quality.
+fn summary(q: &JoinQuality) -> JoinedQuality {
+    let p = &q.quality;
+    let worst = |list: &[(QualityMeasure, bool, Option<WorstAt>)]| -> Vec<WorstCell> {
+        list.iter()
+            .filter_map(|&(measure, wall, w)| {
+                let w = w?;
+                w.value.is_finite().then(|| WorstCell {
+                    measure,
+                    wall,
+                    value: w.value,
+                    element: w.tet as u64 + 1,
+                    neighbour: w.neighbour.map(|n| n as u64 + 1),
+                    point: w.point,
+                })
+            })
+            .collect()
+    };
+    JoinedQuality {
+        cells: p.cells as u64,
+        faces: p.faces as u64,
+        volume: q.check.volume,
+        max_non_orthogonality_degrees: p.max_non_orthogonality_degrees,
+        mean_non_orthogonality_degrees: p.mean_non_orthogonality_degrees,
+        max_skewness: p.max_skewness,
+        wall_max_non_orthogonality_degrees: p.wall_max_non_orthogonality_degrees,
+        wall_max_skewness: p.wall_max_skewness,
+        boundary_max_skewness: p.boundary_max_skewness,
+        max_flatness_degrees: p.max_flatness_degrees,
+        max_size_ratio: q.max_size_ratio,
+        top_faces: q.top_faces as u64,
+        top_max_non_orthogonality_degrees: q.top_max_non_orthogonality_degrees,
+        top_mean_non_orthogonality_degrees: q.top_mean_non_orthogonality_degrees,
+        top_max_skewness: q.top_max_skewness,
+        top_max_volume_ratio: q.top_max_volume_ratio,
+        top_mean_volume_ratio: q.top_mean_volume_ratio,
+        worst_cells: worst(&[
+            (
+                QualityMeasure::NonOrthogonality,
+                false,
+                p.worst_non_orthogonality,
+            ),
+            (QualityMeasure::Skewness, false, p.worst_skewness),
+            (
+                QualityMeasure::NonOrthogonality,
+                true,
+                p.wall_worst_non_orthogonality,
+            ),
+            (QualityMeasure::Skewness, true, p.wall_worst_skewness),
+            (QualityMeasure::SizeRatio, false, q.worst_size_ratio),
+        ]),
+        top_worst_cells: worst(&[
+            (
+                QualityMeasure::NonOrthogonality,
+                false,
+                q.top_worst_non_orthogonality,
+            ),
+            (QualityMeasure::Skewness, false, q.top_worst_skewness),
+            (QualityMeasure::VolumeRatio, false, q.top_worst_volume_ratio),
+        ]),
+    }
+}
+
 /// The layers of part `r` and their join to its core: `None` when no layer
-/// control covers it. Each join that fails is a `BL_JOIN_FAILED` warning in
-/// `log`; the layers' own records go there too.
+/// control covers it. Each join that fails is a `BL_JOIN_FAILED` or
+/// `BL_INVERTED_PRISM` warning in `log`, and the part keeps no layers; the
+/// layers' own records, and the joined mesh's gate's (`VOL_LOW_QUALITY`,
+/// `VOL_GRADATION`), go there too.
 pub fn part_join(
     model: &SurfaceModel,
     r: &RepairedPart,
@@ -555,23 +928,20 @@ pub fn part_join(
     {
         None
     } else {
-        match join(model, &surface, &layers.layers, &layers.core, h, config) {
-            Ok(j) => Some(j),
+        match join(model, &surface, &layers.layers, &layers.core, h, config).and_then(|j| {
+            let q = gate(&r.name, &j, log)?;
+            Ok((j, q))
+        }) {
+            Ok(jq) => Some(jq),
             Err(failure) => {
-                let (cause, reason) = match &failure {
-                    JoinFailure::Kernel(e) => ("core_mesh", e.clone()),
-                    JoinFailure::Invalid(e) => ("invalid", e.clone()),
-                };
-                log.push(
-                    Record::new(DefectCode::BlJoinFailed, Stage::VolumeMesh)
-                        .part(&r.name)
-                        .measured("cause", cause)
-                        .measured("reason", reason)
-                        .hint("the layers could not be joined to the tet core: the part keeps no layers"),
-                );
+                log.push(failure_record(&r.name, &failure));
                 None
             }
         }
+    };
+    let (joined, joined_quality) = match joined {
+        Some((j, q)) => (Some(j), Some(q)),
+        None => (None, None),
     };
     // The summary of the layers kept.
     let core = &layers.core;
@@ -598,6 +968,7 @@ pub fn part_join(
             })
         })
         .count() as u64;
+    s.quality = joined_quality;
     Some(PartJoin {
         surface,
         layers,

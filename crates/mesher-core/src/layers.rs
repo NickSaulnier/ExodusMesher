@@ -339,6 +339,7 @@ pub fn part_layer_mesh(
         core_tets: 0,
         steiner_points: 0,
         coned_cells: 0,
+        quality: None,
         controls: patches,
     };
     Some(PartLayerMesh {

@@ -297,6 +297,45 @@ fn a_stair_step_ramps_down_across_the_faces_beside_it() {
 }
 
 #[test]
+fn a_hole_in_the_layers_ramps_one_layer_a_face() {
+    // A floor of 8 x 8 squares with 5 layers, one inner square with none:
+    // the columns around it step down a layer a face (LEVEL_STEP), so every
+    // face's corners are within a layer of each other and no face holds
+    // more than one collapsed cell (a stack of them is skewed without
+    // bound).
+    let (p, t, floor) = floor_box(8, 1.0);
+    let wall: Vec<bool> = (0..t.len()).map(|f| f < floor).collect();
+    let (_, mut l) = layered(&p, &t, &wall, 0.1, 5);
+    let hole = 2 * (3 * 8 + 3);
+    for f in [hole, hole + 1] {
+        l.face_built[f] = 0;
+    }
+    let core = core_surface(&p, &t, &wall, &l);
+    check(&p, &t, &core);
+    assert!(core.lowered.is_empty(), "{:?}", core.lowered);
+    let mut collapsed = vec![0usize; floor];
+    for &f in core.pyramid_face.iter().chain(&core.tet_face) {
+        collapsed[f as usize] += 1;
+    }
+    let mut most = 0;
+    for f in 0..floor {
+        let levels = t[f].map(|v| core.level(&l, v));
+        let (lo, hi) = (*levels.iter().min().unwrap(), *levels.iter().max().unwrap());
+        assert!(hi - lo <= 1, "face {f}: {levels:?}");
+        assert!(
+            collapsed[f] <= 1,
+            "face {f}: {} collapsed cells",
+            collapsed[f]
+        );
+        most = most.max(hi);
+    }
+    // The hole's corners keep none; far from it, all five.
+    assert!(t[hole].iter().all(|&v| core.level(&l, v) == 0));
+    assert_eq!(most, 5);
+    assert!(collapsed.iter().sum::<usize>() > 0);
+}
+
+#[test]
 fn a_stair_step_at_the_border_ramps_the_walls_beside_it() {
     let (p, t, floor) = floor_box(4, 1.0);
     let wall: Vec<bool> = (0..t.len()).map(|f| f < floor).collect();
