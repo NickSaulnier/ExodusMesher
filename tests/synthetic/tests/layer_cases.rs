@@ -7,17 +7,28 @@
 //! orientation of its corners; no two layer tops cross (all pairs, exact);
 //! and every layer point is in the volume (its winding number at least a
 //! half: on the walls beside, or inside).
+//!
+//! Milestone 23, stage 5: each joined mesh as the mesh files hold it
+//! (`join::cells`, `volume::assemble`): its OBJ groups as side sets of
+//! their areas exactly, every boundary side in one, the layer top an
+//! interior side set; Exodus written; `mesher-fvm` solving a manufactured
+//! problem on it. With `SUITE_FOAM_DIR=<dir>` each case's OpenFOAM case,
+//! Fluent file and `.meshb` go there, for `tests/foam/check.sh` (CI runs
+//! `checkMesh` on them).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mesher_core::Kernel;
 use mesher_core::diagnose::{Tolerances, check_part_pairs, diagnose, select_parts};
-use mesher_core::join::part_join;
+use mesher_core::join::{PartJoin, part_join};
 use mesher_core::layers::face_controls;
 use mesher_core::mesh::VolumeMesh;
 use mesher_core::mesh::{Cell, cell_volume};
+use mesher_core::model::SurfaceModel;
 use mesher_core::repair::repair;
 use mesher_core::report::LayersSummary;
+use mesher_core::volume::{MeshedPart, assemble, with_layer_tops};
 use mesher_core::{DefectCode, JobConfig, LayerControl, RecordLog};
 use mesher_geom::intersect::faces_intersect;
 use mesher_geom::polygon::triangulate_polygon;
@@ -116,7 +127,7 @@ fn walls(layers: u32, first: f64) -> JobConfig {
 }
 
 /// Mesh the layers of `scene` and check the exit criterion on them.
-fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
+fn check(name: &str, scene: &Scene, config: &JobConfig) -> LayersSummary {
     let obj = scene.to_obj();
     let mut log = RecordLog::new();
     let model = parse_obj(obj.as_bytes(), &mut log, &mut |_| {});
@@ -528,7 +539,161 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
         joined.tets.len() - joined.layer_tets,
         joined.steiner_points
     );
+    through_the_files(name, &model, &pj, q.top_faces);
     s.clone()
+}
+
+/// The vector area's length of polygon `f`.
+fn polygon_area(p: &[[f64; 3]], f: &[u32]) -> f64 {
+    let mut a = [0.0; 3];
+    for i in 0..f.len() {
+        let (x, y) = (p[f[i] as usize], p[f[(i + 1) % f.len()] as usize]);
+        a = add(a, cross(x, y));
+    }
+    0.5 * dot(a, a).sqrt()
+}
+
+/// Stage 5: the joined mesh as the files hold it.
+fn through_the_files(name: &str, model: &SurfaceModel, pj: &PartJoin, top_faces: u64) {
+    let r = &pj.surface;
+    let cells = mesher_core::join::cells(model, pj)
+        .expect("every boundary side labelled")
+        .expect("joined");
+    let part = MeshedPart {
+        part: 0,
+        name: r.name.clone(),
+        kernel: Kernel::Delaunay,
+        points: Vec::new(),
+        tets: Vec::new(),
+        face_groups: Vec::new(),
+        layers: Some(cells),
+    };
+    let mesh = assemble(std::slice::from_ref(&part));
+    assert_eq!(mesh.blocks.len(), 1);
+    assert!(!mesh.blocks[0].wedges.is_empty());
+    // Each group's area on the surface the layers grew from.
+    let mut want: BTreeMap<String, f64> = BTreeMap::new();
+    for (f, t) in r.faces.iter().enumerate() {
+        let g = r.face_origin[f]
+            .and_then(|t| model.polygon_of(t))
+            .and_then(|p| p.group)
+            .map(|g| model.groups[g as usize].clone())
+            .expect("every face in a group");
+        *want.entry(g).or_default() += polygon_area(&r.points, t);
+    }
+    let boundary: BTreeSet<(u32, u8)> = mesh.boundary_sides(0).into_iter().collect();
+    let side_area = |&(e, s): &(u32, u8)| {
+        let face = mesh.element(e).unwrap().side(s).unwrap();
+        polygon_area(&mesh.points, face.nodes())
+    };
+    let mut listed: BTreeMap<(u32, u8), usize> = BTreeMap::new();
+    for set in &mesh.side_sets {
+        if set.name == format!("{}_boundary", r.name) {
+            assert_eq!(set.sides.len(), boundary.len());
+            continue;
+        }
+        let area: f64 = set.sides.iter().map(side_area).sum();
+        let w = want[&set.name];
+        assert!(
+            (area - w).abs() < 1e-9 * w,
+            "{name}: side set {} holds {area}, the group {w}",
+            set.name
+        );
+        for &side in &set.sides {
+            assert!(
+                boundary.contains(&side),
+                "{name}: {side:?} not on the boundary"
+            );
+            *listed.entry(side).or_default() += 1;
+        }
+    }
+    assert_eq!(
+        mesh.side_sets.len(),
+        want.len() + 1,
+        "{name}: a side set per group"
+    );
+    assert!(
+        boundary.iter().all(|s| listed.get(s) == Some(&1)),
+        "{name}: every boundary side in one group"
+    );
+    // The prisms' bottoms on the walls: side 4 of each wedge at the wall
+    // is in `wall`.
+    let wall: BTreeSet<(u32, u8)> = mesh
+        .side_sets
+        .iter()
+        .find(|s| s.name == "wall")
+        .map(|s| s.sides.iter().copied().collect())
+        .unwrap();
+    let wedge_sides = wall
+        .iter()
+        .filter(|&&(e, s)| matches!(mesh.element(e), Some(Cell::Wedge(_))) && s == 4)
+        .count();
+    assert!(wedge_sides > 0, "{name}: no prism bottom on the walls");
+
+    // The layer top, as Exodus holds it: interior sides, as many as the
+    // gate counted.
+    let exodus = with_layer_tops(std::slice::from_ref(&part), mesh.clone());
+    let top = exodus
+        .side_sets
+        .iter()
+        .find(|s| s.name == format!("{}_layer_top", r.name))
+        .expect("the layer top");
+    assert_eq!(top.sides.len() as u64, top_faces, "{name}");
+    assert!(top.sides.iter().all(|s| !boundary.contains(s)));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("layer_cases");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut log = RecordLog::new();
+    mesher_io::exodus::write_exodus(
+        &dir.join(format!("{name}.exo")),
+        &exodus,
+        &mesher_io::exodus::ExodusOptions::default(),
+        &mut log,
+    )
+    .expect("Exodus written");
+
+    // The face view, its patches the groups.
+    let faces = mesh.faces().expect("faces");
+    let mut patches: Vec<&str> = faces.patches.iter().map(|p| p.name.as_str()).collect();
+    patches.sort_unstable();
+    let mut groups: Vec<&str> = want.keys().map(String::as_str).collect();
+    groups.sort_unstable();
+    assert_eq!(patches, groups, "{name}");
+
+    // A manufactured problem: the corrected scheme on the mixed cells.
+    let nodes: Vec<&[u32]> = faces.faces.iter().collect();
+    let poly = mesher_fvm::Polyhedra {
+        points: &mesh.points,
+        faces: &nodes,
+        owner: &faces.owner,
+        neighbour: &faces.neighbour,
+        cells: faces.cells,
+    };
+    let exact = |p: [f64; 3]| libm::sin(p[0]) * libm::cos(0.7 * p[1]) + 0.5 * p[2];
+    let source = |p: [f64; 3]| 1.49 * libm::sin(p[0]) * libm::cos(0.7 * p[1]);
+    let solved = mesher_fvm::solve_polyhedra(&poly, &exact, &source, mesher_fvm::Scheme::Corrected)
+        .expect("solved");
+    eprintln!(
+        "{name}: mesher-fvm on {} cells, L2 error {:.2e}, max {:.2e}, correction converged {}",
+        solved.cells, solved.l2_error, solved.max_error, solved.converged
+    );
+    // The correction may stop short of its tolerance (60 passes) and keep
+    // its best pass; the error is what matters (u is of order 1).
+    assert!(solved.max_error < 0.01, "{name}: {solved:?}");
+
+    // For checkMesh (CI) and the Fluent and meshio round trips.
+    if let Some(root) = std::env::var_os("SUITE_FOAM_DIR").filter(|d| !d.is_empty()) {
+        let case = std::path::Path::new(&root).join(format!("layers_{name}"));
+        for (file, text) in mesher_io::foam::foam_files(&mesh, &mut log).expect("faces") {
+            let path = case.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        }
+        let fluent = mesher_io::fluent::fluent_text(&mesh, &mut log).expect("faces");
+        std::fs::write(case.join("mesh_fluent.msh"), fluent).unwrap();
+        let m = mesher_io::meshb::meshb(&mesh).expect("faces");
+        std::fs::write(case.join("mesh.meshb"), m.bytes).unwrap();
+        std::fs::write(case.join("mesh_refs.txt"), m.refs).unwrap();
+    }
 }
 
 #[test]
@@ -544,7 +709,7 @@ fn an_l_shaped_duct() {
         [0.0, 2.0],
     ];
     let (scene, _) = extruded("duct", &l);
-    let s = check(&scene, &walls(5, 0.02));
+    let s = check("duct", &scene, &walls(5, 0.02));
     eprintln!("L duct: {s:?}");
 }
 
@@ -567,7 +732,7 @@ fn a_narrow_channel() {
         [0.0, 1.0],
     ];
     let (scene, _) = extruded("channel", &poly);
-    let s = check(&scene, &walls(5, 0.005));
+    let s = check("channel", &scene, &walls(5, 0.005));
     assert!(s.reduced_columns > 0, "{s:?}");
     // A quarter of 0.05 at most in the channel, of 0.0372 asked.
     assert!(s.smallest_height_ratio <= 0.0125 / 0.037_2 + 1e-9, "{s:?}");
@@ -588,6 +753,6 @@ fn a_u_turn() {
         [0.0, 2.0],
     ];
     let (scene, _) = extruded("u", &u);
-    let s = check(&scene, &walls(5, 0.02));
+    let s = check("u", &scene, &walls(5, 0.02));
     eprintln!("U: {s:?}");
 }

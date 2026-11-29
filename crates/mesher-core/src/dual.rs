@@ -731,12 +731,19 @@ fn angle_degrees(a: Point3, b: Point3) -> Option<f64> {
 }
 
 /// Interior face `k`'s non-orthogonality (degrees: the angle between its
-/// area vector and the line joining its cells' centres) and skewness (the
+/// area vector and the line joining its cells' centres) and skewness (as
+/// `checkMesh` reports it, `mesher_tet::quality::face_skewness`: the
 /// distance from its centre to where that line crosses its plane, over the
-/// line's length), as [`quality`] measures them; `None` for a face of no
-/// area or cells with one centre.
+/// larger of a fifth of the line's length and the face's reach in the
+/// offset's direction), as [`quality`] measures them; `None` for a face of
+/// no area or cells with one centre.
 #[must_use]
-pub fn interior_face(faces: &FaceMesh, g: &Geometry, k: usize) -> Option<(f64, f64)> {
+pub fn interior_face(
+    points: &[Point3],
+    faces: &FaceMesh,
+    g: &Geometry,
+    k: usize,
+) -> Option<(f64, f64)> {
     let (o, n) = (faces.owner[k] as usize, *faces.neighbour.get(k)? as usize);
     let (co, cn) = (g.cell_centres[o], g.cell_centres[n]);
     let fc = g.face_centres[k];
@@ -747,13 +754,11 @@ pub fn interior_face(faces: &FaceMesh, g: &Geometry, k: usize) -> Option<(f64, f
     if dd.is_nan() || dd <= 0.0 {
         return None;
     }
-    let unit = scale(s, 1.0 / norm(s));
-    let skew = if dot(d, unit) > 0.0 {
-        let t = dot(sub(fc, co), unit) / dot(d, unit);
-        norm(sub(fc, add(co, scale(d, t)))) / dd
-    } else {
-        norm(sub(fc, co)) / dd
-    };
+    let corners: Vec<Point3> = face_nodes(faces, k)
+        .iter()
+        .map(|&v| points[v as usize])
+        .collect();
+    let skew = mesher_tet::quality::face_skewness(&corners, fc, s, co, cn);
     Some((angle, skew))
 }
 
@@ -818,7 +823,7 @@ pub fn quality(points: &[Point3], faces: &FaceMesh, geometry: &Geometry) -> Poly
     for k in 0..faces.internal() {
         let (o, n) = (faces.owner[k] as usize, faces.neighbour[k] as usize);
         let fc = g.face_centres[k];
-        let Some((angle, skew)) = interior_face(faces, g, k) else {
+        let Some((angle, skew)) = interior_face(points, faces, g, k) else {
             continue;
         };
         q.max_non_orthogonality_degrees = q.max_non_orthogonality_degrees.max(angle);

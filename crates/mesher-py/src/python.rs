@@ -170,8 +170,10 @@ fn ints<'py, const N: usize>(py: Python<'py>, rows: &[[u32; N]]) -> Bound<'py, P
 
 /// The mesh at `path` (a run's output directory or a `.meshb` file): a dict
 /// of `points` (3 doubles each), `tets` (4 int64 each, 0-based),
-/// `tet_parts`, `triangles` (3 each) and `triangle_patches` (one int64
-/// each) as native-endian bytes, and the names `parts` and `patches`.
+/// `tet_parts`, `prisms` (6 each), `prism_parts`, `pyramids` (5 each),
+/// `pyramid_parts`, `triangles` (3 each), `triangle_patches`, `quads` (4
+/// each) and `quad_patches` (one int64 each for the parts and patches) as
+/// native-endian bytes, and the names `parts` and `patches`.
 /// A missing or unreadable file raises `OSError`; one that is not a
 /// complete mesh, `ValueError`.
 #[pyfunction]
@@ -196,9 +198,15 @@ fn _read_mesh(py: Python<'_>, path: PathBuf) -> PyResult<Bound<'_, PyDict>> {
     d.set_item("points", PyBytes::new(py, &points))?;
     d.set_item("tets", ints(py, &m.tets))?;
     d.set_item("tet_parts", ints(py, &single(&m.tet_parts)))?;
+    d.set_item("prisms", ints(py, &m.prisms))?;
+    d.set_item("prism_parts", ints(py, &single(&m.prism_parts)))?;
+    d.set_item("pyramids", ints(py, &m.pyramids))?;
+    d.set_item("pyramid_parts", ints(py, &single(&m.pyramid_parts)))?;
     d.set_item("parts", m.parts)?;
     d.set_item("triangles", ints(py, &m.triangles))?;
     d.set_item("triangle_patches", ints(py, &single(&m.triangle_patches)))?;
+    d.set_item("quads", ints(py, &m.quads))?;
+    d.set_item("quad_patches", ints(py, &single(&m.quad_patches)))?;
     d.set_item("patches", m.patches)?;
     Ok(d)
 }

@@ -71,7 +71,7 @@ fn bad_faces(id: &str, part: &str, cells: &Joined, first_new: usize) {
     };
     let mut counts: std::collections::BTreeMap<String, [usize; 2]> = Default::default();
     for k in 0..faces.internal() {
-        let Some((angle, skew)) = dual::interior_face(&faces, &g, k) else {
+        let Some((angle, skew)) = dual::interior_face(&mesh.points, &faces, &g, k) else {
             continue;
         };
         let (o, n) = (faces.owner[k] as usize, faces.neighbour[k] as usize);

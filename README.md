@@ -125,7 +125,7 @@ following = report.next_job()      # a failed run's suggested remedy, as a job t
 }
 ```
 
-Severities are `info`, `warning` (repaired; output still valid), `error` (blocks a stage; a fallback may still succeed) and `fatal`. Mesh quality is reported with finite-volume metrics: face non-orthogonality, skewness, neighbour volume ratio and the dihedral angle range and histogram.
+Severities are `info`, `warning` (repaired; output still valid), `error` (blocks a stage; a fallback may still succeed) and `fatal`. Mesh quality is reported with finite-volume metrics: face non-orthogonality, skewness (as OpenFOAM's `checkMesh` reports it), neighbour volume ratio and the dihedral angle range and histogram.
 
 **[docs/report.md](docs/report.md)** is the full reference: every field, every defect code with its default severity and action, what the meshing records measure, the quality metrics, the exit codes, and the other output files.
 
@@ -151,7 +151,7 @@ growth = 1.2
 first_height = 0.001        # model units; or y_plus with reynolds and reference_length
 ```
 
-Each wall vertex gets a column leaning into the volume. Columns are lowered where the layers do not fit (narrow gaps, converging walls, sharp corners), and a face's layers stop below any prism that would invert or cross the surface or other layers, checked by exact predicates. Every reduction and stop is a located record (`BL_LAYERS_REDUCED`, `BL_COLLISION`), and each part's `layers` summary counts them ([report reference](docs/report.md#boundary-layers)). The layers are joined to the tet core (one conformal mesh of prisms, pyramids and tets), gated as a finite-volume solver sees it (an inverted cell is `BL_INVERTED_PRISM` and the part keeps no layers; quality beyond the limits is `VOL_LOW_QUALITY` and `VOL_GRADATION`, and the `layers` summary's `quality` gives the layer top's and the volume jump into the core), and written for now to `layers.vtu` for inspection; writing the joined mesh to every output format is the rest of Milestone 23. Try them on any model with
+Each wall vertex gets a column leaning into the volume. Columns are lowered where the layers do not fit (narrow gaps, converging walls, sharp corners), and a face's layers stop below any prism that would invert or cross the surface or other layers, checked by exact predicates. Every reduction and stop is a located record (`BL_LAYERS_REDUCED`, `BL_COLLISION`), and each part's `layers` summary counts them ([report reference](docs/report.md#boundary-layers)). The layers are joined to the tet core (one conformal mesh of prisms, pyramids and tets), gated as a finite-volume solver sees it (an inverted cell is `BL_INVERTED_PRISM` and the part keeps no layers; quality beyond the limits is `VOL_LOW_QUALITY` and `VOL_GRADATION`, and the `layers` summary's `quality` gives the layer top's and the volume jump into the core), and written to every mesh format in place of the part's tets (prisms and pyramids in their own Exodus blocks, the walls' groups on the prisms' bottoms, and a `<part>_layer_top` side set in `mesh.exo`), with `layers.vtu` kept for inspection. Try them on any model with
 
 ```bash
 cargo run --release -p mesher-synthetic --example layers -- model.obj

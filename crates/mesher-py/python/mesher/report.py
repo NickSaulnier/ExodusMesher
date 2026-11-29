@@ -28,6 +28,7 @@ from ._schema import (
     InputInfo,
     InputStats,
     JobConfig,
+    JoinedQuality,
     Kernel,
     KernelChoice,
     LayerControl,

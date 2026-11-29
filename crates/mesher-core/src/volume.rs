@@ -89,6 +89,9 @@ pub struct MeshedPart {
     pub tets: Vec<[u32; 4]>,
     /// Boundary faces per OBJ group (conformal meshes only), by group name.
     pub face_groups: Vec<(String, Vec<[u32; 3]>)>,
+    /// The part's boundary layers joined to a core (Milestone 23): when
+    /// set, the mesh files hold these cells in place of `tets`.
+    pub layers: Option<crate::join::JoinedCells>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -212,6 +215,7 @@ fn mesh_part(
                         points: c.points,
                         tets: c.tets,
                         face_groups: c.face_groups,
+                        layers: None,
                     });
                     return Ok(());
                 }
@@ -358,6 +362,7 @@ fn mesh_part(
                             points: s.points,
                             tets: s.tets,
                             face_groups: s.face_groups,
+                            layers: None,
                         });
                         return Ok(());
                     }
@@ -420,6 +425,7 @@ fn mesh_part(
                     points: c.points,
                     tets: c.tets,
                     face_groups: c.face_groups,
+                    layers: None,
                 });
                 return Ok(());
             }
@@ -487,6 +493,7 @@ fn mesh_part(
                 points: c.points,
                 tets: c.tets,
                 face_groups: c.face_groups,
+                layers: None,
             });
         }
     }
@@ -1578,6 +1585,14 @@ pub fn dual_mesh(parts: &[MeshedPart], log: &mut RecordLog) -> Result<DualMesh, 
     let mut summaries = Vec::with_capacity(parts.len());
     let mut accepted = 0;
     for part in parts {
+        // A part with boundary layers keeps its cells (as polyhedra): the
+        // dual is of tets alone.
+        if part.layers.is_some() {
+            let m = assemble(std::slice::from_ref(part));
+            let faces = m.faces()?;
+            views.push((m.points, faces));
+            continue;
+        }
         let out = dual_gate(part, log);
         summaries.push((part.part, out.summary));
         match out.dual {
@@ -1757,19 +1772,52 @@ pub fn assemble(parts: &[MeshedPart]) -> VolumeMesh {
     for p in parts {
         let offset = mesh.points.len() as u32;
         point_offsets.push(offset);
-        mesh.points.extend(&p.points);
-        mesh.blocks.push(Block {
-            name: p.name.clone(),
-            tets: p.tets.iter().map(|t| t.map(|v| v + offset)).collect(),
-            ..Block::default()
-        });
+        let shift = |v: &u32| v + offset;
+        if let Some(j) = &p.layers {
+            mesh.points.extend(&j.points);
+            mesh.blocks.push(Block {
+                name: p.name.clone(),
+                tets: j.tets.iter().map(|t| t.each_ref().map(shift)).collect(),
+                wedges: j.wedges.iter().map(|t| t.each_ref().map(shift)).collect(),
+                pyramids: j.pyramids.iter().map(|t| t.each_ref().map(shift)).collect(),
+            });
+        } else {
+            mesh.points.extend(&p.points);
+            mesh.blocks.push(Block {
+                name: p.name.clone(),
+                tets: p.tets.iter().map(|t| t.each_ref().map(shift)).collect(),
+                ..Block::default()
+            });
+        }
     }
     mesh.add_boundary_side_sets();
     let offsets = mesh.block_offsets();
     // The group side sets, by name, in order of first appearance.
     let mut named: BTreeMap<String, usize> = BTreeMap::new();
     let mut group_sets: Vec<SideSet> = Vec::new();
+    let mut set_of = |group: &String, group_sets: &mut Vec<SideSet>| -> usize {
+        *named.entry(group.clone()).or_insert_with(|| {
+            group_sets.push(SideSet {
+                name: group.clone(),
+                sides: Vec::new(),
+            });
+            group_sets.len() - 1
+        })
+    };
     for (b, p) in parts.iter().enumerate() {
+        // A joined part's sides are labelled already.
+        if let Some(j) = &p.layers {
+            for (group, sides) in &j.groups {
+                if sides.is_empty() {
+                    continue;
+                }
+                let at = set_of(group, &mut group_sets);
+                group_sets[at]
+                    .sides
+                    .extend(sides.iter().map(|&(e, s)| (e + offsets[b], s)));
+            }
+            continue;
+        }
         if p.face_groups.is_empty() {
             continue;
         }
@@ -1795,19 +1843,33 @@ pub fn assemble(parts: &[MeshedPart]) -> VolumeMesh {
             if sides.is_empty() {
                 continue;
             }
-            let at = *named.entry(group.clone()).or_insert_with(|| {
-                group_sets.push(SideSet {
-                    name: group.clone(),
-                    sides: Vec::new(),
-                });
-                group_sets.len() - 1
-            });
+            let at = set_of(group, &mut group_sets);
             group_sets[at].sides.extend(sides);
         }
     }
     for mut set in group_sets {
         set.sides.sort_unstable();
         mesh.side_sets.push(set);
+    }
+    mesh
+}
+
+/// `mesh` (assembled from `parts`) with each joined part's layer top as a
+/// side set `<part>_layer_top`: the last layer's sides facing the core
+/// (Milestone 23), interior faces, so for the formats that keep side sets
+/// as they are (Exodus).
+#[must_use]
+pub fn with_layer_tops(parts: &[MeshedPart], mut mesh: VolumeMesh) -> VolumeMesh {
+    let offsets = mesh.block_offsets();
+    for (b, p) in parts.iter().enumerate() {
+        let Some(j) = p.layers.as_ref().filter(|j| !j.layer_top.is_empty()) else {
+            continue;
+        };
+        let offset = offsets.get(b).copied().unwrap_or(0);
+        mesh.side_sets.push(SideSet {
+            name: format!("{}_layer_top", p.name),
+            sides: j.layer_top.iter().map(|&(e, s)| (e + offset, s)).collect(),
+        });
     }
     mesh
 }

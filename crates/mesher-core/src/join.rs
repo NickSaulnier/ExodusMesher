@@ -71,6 +71,13 @@ pub struct Joined {
     /// layers, and the layer cells split into cones to take them.
     pub steiner_points: usize,
     pub coned_cells: usize,
+    /// The kernel's boundary: each piece of the core's surface (in `points`'
+    /// numbering) and the surface face it is a piece of.
+    pub pieces: Vec<([u32; 3], u32)>,
+    /// Each Steiner point's column carried down: the surface vertices it
+    /// lies between (its top's corners, or its edge's ends) and its points
+    /// layer by layer, the wall's first.
+    pub steiner_columns: Vec<(Vec<u32>, Vec<u32>)>,
 }
 
 impl Joined {
@@ -92,6 +99,8 @@ impl Joined {
             layer_tets: core.tets.len(),
             steiner_points: 0,
             coned_cells: 0,
+            pieces: Vec::new(),
+            steiner_columns: Vec::new(),
         }
     }
 
@@ -246,6 +255,11 @@ pub fn join(
     }
     let ids: Vec<u32> = points.iter().map(|&p| gid(p, &mut all)).collect();
     let mut joined = carried;
+    joined.pieces = pieces
+        .iter()
+        .enumerate()
+        .flat_map(|(t, list)| list.iter().map(move |&f| (f, t as u32)))
+        .collect();
     joined.layer_tets = joined.tets.len();
     joined
         .tets
@@ -300,6 +314,7 @@ fn carry(
     let at = |v: u32, j: u32| layers.point(v, j.min(level(v))).unwrap_or(v);
     // Each Steiner point's column: its points by layer.
     struct Column {
+        corners: Vec<u32>,
         points: Vec<u32>,
     }
     let mut columns: BTreeMap<u32, Column> = BTreeMap::new();
@@ -398,7 +413,7 @@ fn carry(
                 points.push((all.len() - 1) as u32);
             }
         }
-        columns.insert(sp, Column { points });
+        columns.insert(sp, Column { corners, points });
     }
     // A node of a cut face: an input vertex's column, or a Steiner point's.
     #[derive(Clone, Copy, PartialEq)]
@@ -524,6 +539,10 @@ fn carry(
         }
     }
     fresh.coned_cells = coned;
+    fresh.steiner_columns = columns
+        .into_values()
+        .map(|c| (c.corners, c.points))
+        .collect();
     Ok(fresh)
 }
 
@@ -653,7 +672,7 @@ pub fn quality(joined: &Joined) -> Result<JoinQuality, MeshProblem> {
             continue;
         }
         out.top_faces += 1;
-        if let Some((angle, skew)) = dual::interior_face(&faces, &g, k) {
+        if let Some((angle, skew)) = dual::interior_face(points, &faces, &g, k) {
             out.top_max_non_orthogonality_degrees =
                 out.top_max_non_orthogonality_degrees.max(angle);
             out.top_max_skewness = out.top_max_skewness.max(skew);
@@ -974,4 +993,266 @@ pub fn part_join(
         layers,
         joined,
     })
+}
+
+/// A part's joined cells as the mesh files hold them (stage 5): one block
+/// of its tets (the layers', then the core's), prisms and pyramids, and its
+/// boundary sides by OBJ group. Elements are numbered in the block's order
+/// (`mesh::Block::cells`), sides by Exodus ordinal.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct JoinedCells {
+    pub points: Vec<Point3>,
+    pub tets: Vec<[u32; 4]>,
+    pub wedges: Vec<[u32; 6]>,
+    pub pyramids: Vec<[u32; 5]>,
+    /// The boundary sides of each OBJ group, by name: the walls on the
+    /// layer cells' bottoms, the faces beside them on the layer cells'
+    /// sides at the walls' borders and on the core's tets.
+    pub groups: Vec<(String, Vec<(u32, u8)>)>,
+    /// The layer top: each layer cell's side facing a core tet.
+    pub layer_top: Vec<(u32, u8)>,
+}
+
+/// The cells of `pj`'s joined mesh with their boundary sides labelled by
+/// the surface faces they lie on, and those faces' OBJ groups; `None` when
+/// the part keeps no layers.
+///
+/// A core tet's boundary side is a piece of the core's surface (the
+/// kernel's boundary), so of its face. A layer cell's is on its own wall
+/// face when every node is at the wall (the surface's vertices and the
+/// carried columns' first points), else on its wall face's border, at the
+/// layers' side over one of its edges: that is in the plane of the face
+/// across the edge (border columns slide on it), whose side it is.
+///
+/// # Errors
+/// A [`JoinFailure::Invalid`] when a boundary side is on neither (the join
+/// is not conformal).
+pub fn cells(model: &SurfaceModel, pj: &PartJoin) -> Result<Option<JoinedCells>, JoinFailure> {
+    let Some(joined) = &pj.joined else {
+        return Ok(None);
+    };
+    let surface = &pj.surface;
+    let layers = &pj.layers.layers;
+    let n_surface = surface.points.len() as u32;
+    // Each node's surface vertices: a column's point its vertex, a carried
+    // column's its corners; and whether it is at the wall.
+    let mut vertices: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut wall: BTreeSet<u32> = BTreeSet::new();
+    for (c, &v) in layers.column_vertices.iter().enumerate() {
+        let (Some(first), Some(&n)) = (
+            layers.column_first.get(c).copied().flatten(),
+            layers.column_layers.get(c),
+        ) else {
+            continue;
+        };
+        for p in first..first + n {
+            vertices.insert(p, vec![v]);
+        }
+    }
+    for (corners, points) in &joined.steiner_columns {
+        for (j, &p) in points.iter().enumerate() {
+            vertices.insert(p, corners.clone());
+            if j == 0 {
+                wall.insert(p);
+            }
+        }
+    }
+    let vertices_of = |p: u32| -> Vec<u32> {
+        if p < n_surface {
+            vec![p]
+        } else {
+            vertices.get(&p).cloned().unwrap_or_default()
+        }
+    };
+    let at_wall = |p: u32| p < n_surface || wall.contains(&p);
+    // The surface's faces across each edge.
+    let mut across: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
+    for (f, t) in surface.faces.iter().enumerate() {
+        for k in 0..3 {
+            let (u, v) = (t[k], t[(k + 1) % 3]);
+            across
+                .entry((u.min(v), u.max(v)))
+                .or_default()
+                .push(f as u32);
+        }
+    }
+    let mut piece_of: BTreeMap<[u32; 3], u32> = BTreeMap::new();
+    for &(mut nodes, f) in &joined.pieces {
+        nodes.sort_unstable();
+        piece_of.insert(nodes, f);
+    }
+
+    let block = joined.block("part");
+    let cells: Vec<Cell> = block.cells().collect();
+    let (n_tets, n_wedges) = (joined.tets.len(), joined.wedges.len());
+    let core = |e: usize| (joined.layer_tets..n_tets).contains(&e);
+    // A layer cell's wall face.
+    let wall_face = |e: usize| -> Option<u32> {
+        if e < joined.layer_tets {
+            joined.tet_face.get(e).copied()
+        } else if e < n_tets {
+            None
+        } else if e < n_tets + n_wedges {
+            joined.wedge_face.get(e - n_tets).copied()
+        } else {
+            joined.pyramid_face.get(e - n_tets - n_wedges).copied()
+        }
+    };
+    let mut keys: Vec<([u32; 4], u32, u8)> = Vec::with_capacity(5 * cells.len());
+    for (e, cell) in cells.iter().enumerate() {
+        for (side, face) in cell.sides() {
+            keys.push((face.key(), e as u32, side));
+        }
+    }
+    keys.sort_unstable();
+    let mut on_face: Vec<(u32, u8, u32)> = Vec::new();
+    let mut layer_top = Vec::new();
+    let mut i = 0;
+    while i < keys.len() {
+        let j = (i..keys.len())
+            .find(|&j| keys[j].0 != keys[i].0)
+            .unwrap_or(keys.len());
+        match keys[i..j] {
+            [(_, e, side)] => {
+                let nodes: Vec<u32> = cells[e as usize]
+                    .side(side)
+                    .map(|f| f.nodes().to_vec())
+                    .unwrap_or_default();
+                let f = if core(e as usize) {
+                    core_side(&nodes, &piece_of, &joined.points)?
+                } else {
+                    let own = wall_face(e as usize).ok_or_else(|| {
+                        JoinFailure::Invalid(format!("cell {e} has no wall face"))
+                    })?;
+                    if nodes.iter().all(|&p| at_wall(p)) {
+                        own
+                    } else {
+                        let edge: BTreeSet<u32> =
+                            nodes.iter().flat_map(|&p| vertices_of(p)).collect();
+                        let edge: Vec<u32> = edge.into_iter().collect();
+                        let tri = surface.faces.get(own as usize).copied().unwrap_or_default();
+                        let other = match edge[..] {
+                            [u, v] if tri.contains(&u) && tri.contains(&v) => across
+                                .get(&(u, v))
+                                .and_then(|fs| fs.iter().copied().find(|&g| g != own)),
+                            _ => None,
+                        };
+                        other.ok_or_else(|| {
+                            JoinFailure::Invalid(format!(
+                                "a layer cell's boundary side is neither on its wall nor at its border (at {:?})",
+                                nodes.first().and_then(|&p| joined.points.get(p as usize))
+                            ))
+                        })?
+                    }
+                };
+                on_face.push((e, side, f));
+            }
+            [(_, a, sa), (_, b, sb)] => {
+                if core(a as usize) != core(b as usize) {
+                    layer_top.push(if core(a as usize) { (b, sb) } else { (a, sa) });
+                }
+            }
+            _ => {
+                return Err(JoinFailure::Invalid(
+                    "a face on more than two cells".to_owned(),
+                ));
+            }
+        }
+        i = j;
+    }
+    let group_of = |f: u32| -> Option<&String> {
+        surface
+            .face_origin
+            .get(f as usize)
+            .copied()
+            .flatten()
+            .and_then(|t| model.polygon_of(t))
+            .and_then(|p| p.group)
+            .and_then(|g| model.groups.get(g as usize))
+    };
+    let mut groups: BTreeMap<String, Vec<(u32, u8)>> = BTreeMap::new();
+    for &(e, side, f) in &on_face {
+        if let Some(g) = group_of(f) {
+            groups.entry(g.clone()).or_default().push((e, side));
+        }
+    }
+    for sides in groups.values_mut() {
+        sides.sort_unstable();
+    }
+    layer_top.sort_unstable();
+    Ok(Some(JoinedCells {
+        points: joined.points.clone(),
+        tets: block.tets,
+        wedges: block.wedges,
+        pyramids: block.pyramids,
+        groups: groups.into_iter().collect(),
+        layer_top,
+    }))
+}
+
+/// The surface face a core tet's boundary side (`nodes`) is a piece of.
+fn core_side(
+    nodes: &[u32],
+    piece_of: &BTreeMap<[u32; 3], u32>,
+    points: &[Point3],
+) -> Result<u32, JoinFailure> {
+    let mut k: Vec<u32> = nodes.to_vec();
+    k.sort_unstable();
+    let at = k.first().and_then(|&p| points.get(p as usize)).copied();
+    <[u32; 3]>::try_from(k)
+        .ok()
+        .and_then(|k| piece_of.get(&k).copied())
+        .ok_or_else(|| {
+            JoinFailure::Invalid(format!(
+                "a core tet's boundary side is not on the core's surface (at {at:?})"
+            ))
+        })
+}
+
+/// [`part_join`], and the joined cells for the mesh files (stage 5):
+/// `None` when no layer control covers the part. A part without a mesh of
+/// its own (`meshed` false: every kernel failed it without layers) keeps
+/// no layers, as does one whose boundary sides cannot all be labelled
+/// ([`cells`]): a `BL_JOIN_FAILED` warning each.
+pub fn part_join_cells(
+    model: &SurfaceModel,
+    r: &RepairedPart,
+    config: &JobConfig,
+    meshed: bool,
+    log: &mut RecordLog,
+) -> Option<(PartJoin, Option<JoinedCells>)> {
+    let mut pj = part_join(model, r, config, log)?;
+    if pj.joined.is_none() {
+        return Some((pj, None));
+    }
+    let record = if meshed {
+        match cells(model, &pj) {
+            Ok(c) => return Some((pj, c)),
+            Err(failure) => failure_record(&r.name, &failure),
+        }
+    } else {
+        Record::new(DefectCode::BlJoinFailed, Stage::VolumeMesh)
+            .part(&r.name)
+            .measured("cause", "unmeshed")
+            .measured("reason", "the part has no mesh without layers")
+            .hint("every kernel failed the part without layers, so it has no mesh; its joined layers are not written either")
+    };
+    log.push(record);
+    keep_no_layers(&mut pj);
+    Some((pj, None))
+}
+
+/// Drop `pj`'s join: the part keeps no layers.
+fn keep_no_layers(pj: &mut PartJoin) {
+    pj.joined = None;
+    let s = &mut pj.layers.summary;
+    s.joined = false;
+    s.prisms = 0;
+    s.pyramids = 0;
+    s.layer_tets = 0;
+    s.steiner_points = 0;
+    s.coned_cells = 0;
+    s.core_tets = 0;
+    s.full_faces = 0;
+    s.quality = None;
 }

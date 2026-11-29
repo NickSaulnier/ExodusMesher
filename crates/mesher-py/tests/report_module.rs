@@ -41,6 +41,33 @@ fn generated_report_module_is_current() {
     );
 }
 
+/// `mesher/report.py` imports every type the module exports (but the
+/// `Report`, which it extends), so `from .report import *` in the package
+/// finds each one: a type missing there breaks `import mesher`.
+#[test]
+fn report_py_imports_every_schema_type() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("python/mesher/report.py");
+    let report = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
+    let start = report
+        .find("from ._schema import (\n")
+        .expect("report.py imports from _schema");
+    let rest = &report[start..];
+    let imported: Vec<&str> = rest[..rest.find(')').unwrap()]
+        .lines()
+        .skip(1)
+        .map(|l| l.trim().trim_end_matches(','))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let text = std::fs::read_to_string(repo_root().join("schema/report.schema.json")).unwrap();
+    let schema: Value = serde_json::from_str(&text).unwrap();
+    for name in schema["$defs"].as_object().unwrap().keys() {
+        assert!(
+            imported.contains(&name.as_str()),
+            "report.py does not import {name} from _schema"
+        );
+    }
+}
+
 /// Every object and enum in the schema is in the module, and every
 /// property of each object is a field of its class.
 #[test]

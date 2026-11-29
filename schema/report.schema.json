@@ -1171,7 +1171,7 @@
           "minimum": 0
         },
         "joined": {
-          "description": "Whether the layers were joined to the tet core: false when the join\nfailed (`BL_JOIN_FAILED`) and the part keeps no layers.",
+          "description": "Whether the layers were joined to the tet core, so that the mesh\nfiles hold the joined cells in place of the part's tets: false when\nthe join failed (`BL_JOIN_FAILED`) and the part keeps no layers.",
           "type": "boolean",
           "default": false
         },
@@ -1467,12 +1467,12 @@
       "description": "A mesh file format the worker writes.",
       "oneOf": [
         {
-          "description": "Exodus II (`mesh.exo`): a `TETRA4` block per part (with `cells`\n`dual`, an `NSIDED` face block and an `NFACED` element block), side\nsets.",
+          "description": "Exodus II (`mesh.exo`): a `TETRA4` block per part (with boundary\nlayers also `WEDGE6` and `PYRAMID5` blocks; with `cells` `dual`, an\n`NSIDED` face block and an `NFACED` element block), side sets.",
           "type": "string",
           "const": "exodus"
         },
         {
-          "description": "Gmsh MSH 4.1 (`mesh.msh`); tetrahedra only.",
+          "description": "Gmsh MSH 4.1 (`mesh.msh`): tetrahedra, and with boundary layers\nprisms and pyramids; no polyhedra.",
           "type": "string",
           "const": "gmsh"
         },
@@ -1492,7 +1492,7 @@
           "const": "fluent"
         },
         {
-          "description": "A libMeshb binary file (`mesh.meshb`): tetrahedra referenced by part,\nboundary triangles by patch, with `mesh_refs.txt` naming each\nreference; tetrahedra only. Not written by default.",
+          "description": "A libMeshb binary file (`mesh.meshb`): tetrahedra (and with boundary\nlayers prisms and pyramids) referenced by part, boundary triangles\n(and quads) by patch, with `mesh_refs.txt` naming each reference; no\npolyhedra. Not written by default.",
           "type": "string",
           "const": "meshb"
         }

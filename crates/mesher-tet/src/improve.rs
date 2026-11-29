@@ -22,8 +22,10 @@
 //! - each face's non-orthogonality: the angle between its normal and the
 //!   line joining the centroids of its two cells, or, on the boundary, the
 //!   line from its cell's centroid to its own centroid;
-//! - each interior face's skewness: the distance from its centroid to where
-//!   the centroid line crosses its plane, over the centroid distance.
+//! - each interior face's skewness, as `checkMesh` reports it
+//!   (`quality::face_skewness`): the distance from its centroid to where
+//!   the centroid line crosses its plane, over the larger of a fifth of the
+//!   centroid distance and the face's reach in the offset's direction.
 //!
 //! A cell's quality is the worst of its own angle and its four faces',
 //! capped at 1: a cell on target in every measure is not improved further.
@@ -67,7 +69,7 @@ use mesher_geom::{Point3, Sign};
 use rayon::prelude::*;
 
 use crate::fxhash::FxHashMap;
-use crate::quality::float_volume;
+use crate::quality::{face_skewness, float_volume};
 use crate::smooth::{best_position, min_dihedral};
 
 /// An operation must raise the worst quality of its region by more than
@@ -296,13 +298,8 @@ impl Targets {
             let angle = libm::acos((along / length).clamp(-1.0, 1.0)).to_degrees();
             s = (90.0 - angle) / (90.0 - self.non_orthogonality);
         }
-        if other.is_some() && self.skewness.is_finite() {
-            let skew = if along > 0.0 {
-                let x = add(c, scale(line, dot(sub(fc, c), n) / along));
-                norm(sub(fc, x)) / length
-            } else {
-                norm(sub(fc, c)) / length
-            };
+        if let Some(o) = other.filter(|_| self.skewness.is_finite()) {
+            let skew = face_skewness(&[a, b, d], fc, n, c, o);
             s = s.min(self.skewness / skew);
         }
         if s.is_nan() { f64::NEG_INFINITY } else { s }

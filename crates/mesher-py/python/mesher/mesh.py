@@ -2,9 +2,10 @@
 
 The worker writes ``mesh.meshb`` (with ``mesh_refs.txt`` naming its
 references) when ``"meshb"`` is among the run's formats. ``read_mesh``
-reads it: points, tetrahedra (0-based) with each one's part, and boundary
-triangles with each one's patch, as numpy arrays when numpy is installed,
-else tuples.
+reads it: points, cells (0-based: tetrahedra, and with boundary layers
+prisms and pyramids) with each one's part, and boundary faces (triangles,
+and quads on the prisms' sides) with each one's patch, as numpy arrays
+when numpy is installed, else tuples.
 """
 
 from __future__ import annotations
@@ -24,8 +25,13 @@ class Mesh:
     """A volume mesh: ``points`` (n × 3 floats), ``tets`` (m × 4 indices into
     ``points``, 0-based, as the worker wrote them), ``tet_parts`` (per
     tetrahedron, its index in ``parts``), ``triangles`` (k × 3: each
-    boundary face once, ordered so its normal points out of its cell) and
-    ``triangle_patches`` (per triangle, its index in ``patches``).
+    boundary triangle once, ordered so its normal points out of its cell)
+    and ``triangle_patches`` (per triangle, its index in ``patches``).
+    With boundary layers (Milestone 23) also ``prisms`` (× 6, Exodus order:
+    a bottom triangle, then the top over it) and ``pyramids`` (× 5: the base
+    quad, then the apex), with ``prism_parts`` and ``pyramid_parts``, and
+    boundary ``quads`` (× 4, the prisms' sides, outward) with
+    ``quad_patches``; without them these are empty.
 
     Arrays are read-only numpy arrays (float64, int64) when the mesh was
     read with numpy, else tuples of tuples (and tuples of ints for the
@@ -45,6 +51,12 @@ class Mesh:
     patches: Tuple[str, ...]
     #: The ``.meshb`` file read.
     path: pathlib.Path
+    prisms: Any = ()
+    prism_parts: Any = ()
+    pyramids: Any = ()
+    pyramid_parts: Any = ()
+    quads: Any = ()
+    quad_patches: Any = ()
 
     def part_tets(self, name: str) -> Any:
         """The tetrahedra of the part named ``name``; ``KeyError`` if the mesh
@@ -105,10 +117,8 @@ def read_mesh(path: Union[str, "os.PathLike[str]"], *, numpy: Optional[bool] = N
             return np.frombuffer(data, dtype=np.int64)
 
         points = rows(raw["points"], np.float64, 3)
-        tets = rows(raw["tets"], np.int64, 4)
-        triangles = rows(raw["triangles"], np.int64, 3)
-        tet_parts = flat(raw["tet_parts"])
-        triangle_patches = flat(raw["triangle_patches"])
+        cells = {k: rows(raw[k], np.int64, n) for k, n in _CELLS}
+        groups = {k: flat(raw[k]) for k in _GROUPS}
     else:
 
         def rows(data: bytes, code: str, k: int) -> Any:  # type: ignore[misc]
@@ -119,18 +129,19 @@ def read_mesh(path: Union[str, "os.PathLike[str]"], *, numpy: Optional[bool] = N
             return tuple(memoryview(data).cast("q"))
 
         points = rows(raw["points"], "d", 3)
-        tets = rows(raw["tets"], "q", 4)
-        triangles = rows(raw["triangles"], "q", 3)
-        tet_parts = flat(raw["tet_parts"])
-        triangle_patches = flat(raw["triangle_patches"])
+        cells = {k: rows(raw[k], "q", n) for k, n in _CELLS}
+        groups = {k: flat(raw[k]) for k in _GROUPS}
     file = path / "mesh.meshb" if path.is_dir() else path
     return Mesh(
         points=points,
-        tets=tets,
-        tet_parts=tet_parts,
         parts=tuple(raw["parts"]),
-        triangles=triangles,
-        triangle_patches=triangle_patches,
         patches=tuple(raw["patches"]),
         path=file,
+        **cells,
+        **groups,
     )
+
+
+#: The element arrays and their widths, and their group indices.
+_CELLS = (("tets", 4), ("prisms", 6), ("pyramids", 5), ("triangles", 3), ("quads", 4))
+_GROUPS = ("tet_parts", "prism_parts", "pyramid_parts", "triangle_patches", "quad_patches")

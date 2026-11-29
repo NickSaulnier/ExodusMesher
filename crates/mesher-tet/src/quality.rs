@@ -3,7 +3,47 @@
 //! in Milestone 8.
 
 use mesher_geom::Point3;
-use mesher_geom::vec3::{cross, dot, norm, scale, sub};
+use mesher_geom::vec3::{add, cross, dot, norm, scale, sub};
+
+/// An interior face's skewness as `checkMesh` reports it: the distance from
+/// the face's centre `centre` to where the line from its cell's centre `a`
+/// to the centre across `b` crosses the face's plane (normal `normal`, out
+/// of `a`'s cell, any length), over the larger of a fifth of the line's
+/// length and the face's reach in the direction of that offset (the
+/// largest distance, along it, from the centre to a corner of `corners`).
+/// Where the line does not cross the plane forward, the offset is the
+/// centre's from `a`. Found to match `checkMesh`'s output to rounding (its
+/// skewness field, on tet, mixed and polyhedral cases; Nov 29, 2026), not
+/// taken from its code. A thin face with its offset along the face is
+/// measured against its width there, not against the cells' spacing
+/// (which across a thin layer is the layer's height).
+#[must_use]
+pub fn face_skewness(
+    corners: &[Point3],
+    centre: Point3,
+    normal: Point3,
+    a: Point3,
+    b: Point3,
+) -> f64 {
+    let d = sub(b, a);
+    let along = dot(d, normal);
+    let off = if along > 0.0 {
+        let t = dot(sub(centre, a), normal) / along;
+        sub(centre, add(a, scale(d, t)))
+    } else {
+        sub(centre, a)
+    };
+    let m = norm(off);
+    if m.is_nan() || m <= 0.0 {
+        return if m == 0.0 { 0.0 } else { f64::NAN };
+    }
+    let dir = scale(off, 1.0 / m);
+    let reach = corners
+        .iter()
+        .map(|&p| dot(dir, sub(p, centre)).abs())
+        .fold(0.2 * norm(d), f64::max);
+    m / reach
+}
 
 /// The six dihedral angles of a tetrahedron, in degrees, at edges
 /// (0,1), (0,2), (0,3), (1,2), (1,3), (2,3).
@@ -286,13 +326,7 @@ pub fn fv_quality(points: &[Point3], tets: &[[u32; 4]]) -> FvQuality {
         q.max_non_orthogonality_degrees = q.max_non_orthogonality_degrees.max(angle);
         sum += angle;
         count += 1;
-        let skew = if dot(d, n) > 0.0 {
-            let t = dot(sub(fc, cj), n) / dot(d, n);
-            let x = [0, 1, 2].map(|m| cj[m] + t * d[m]);
-            norm(sub(fc, x)) / dd
-        } else {
-            norm(sub(fc, cj)) / dd
-        };
+        let skew = face_skewness(&face, fc, n, cj, ci);
         q.max_skewness = q.max_skewness.max(skew);
         let at = |value| WorstAt {
             value,
@@ -329,6 +363,54 @@ pub fn fv_quality(points: &[Point3], tets: &[[u32; 4]]) -> FvQuality {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The offset over the face's reach along it, floored at a fifth of the
+    /// centres' distance: on a square, and on a thin quad (a layer's side),
+    /// where the floor holds.
+    #[test]
+    fn skewness_is_the_offset_over_the_faces_reach() {
+        let square = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let n = [0.0, 0.0, 1.0];
+        let s = face_skewness(
+            &square,
+            [0.5, 0.5, 0.0],
+            n,
+            [0.8, 0.5, -0.5],
+            [0.8, 0.5, 0.5],
+        );
+        assert!((s - 0.3 / 0.5).abs() < 1e-12, "{s}");
+        // Centres on the face's normal: no offset.
+        let s = face_skewness(
+            &square,
+            [0.5, 0.5, 0.0],
+            n,
+            [0.5, 0.5, -1.0],
+            [0.5, 0.5, 2.0],
+        );
+        assert_eq!(s, 0.0);
+        // A quad 1 wide and 0.01 tall in y = 0, the centres across it 1
+        // apart and 0.003 above its centre: the reach along the offset is
+        // 0.005, the floor 0.2.
+        let thin = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.01],
+            [0.0, 0.0, 0.01],
+        ];
+        let s = face_skewness(
+            &thin,
+            [0.5, 0.0, 0.005],
+            [0.0, 1.0, 0.0],
+            [0.5, -0.5, 0.008],
+            [0.5, 0.5, 0.008],
+        );
+        assert!((s - 0.003 / 0.2).abs() < 1e-12, "{s}");
+    }
 
     /// Two tets on one face, the second's apex far out: their longest edges
     /// differ, and the size ratio names that face.

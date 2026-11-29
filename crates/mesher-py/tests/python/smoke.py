@@ -169,13 +169,23 @@ def typed(out, cube, run):
     # Boundary-layer controls (Milestone 22): summarized per part.
     layered = out / "layers.toml"
     layered.write_text(
-        f"input = '{cube}'\noutput = 'layers_out'\n\n[settings]\nelement_size = 0.2\n\n"
+        f"input = '{cube}'\noutput = 'layers_out'\n\n[settings]\nelement_size = 0.2\nformats = ['exodus', 'meshb']\n\n"
         "[[settings.layers]]\npart = '1'\nlayers = 3\ny_plus = 1.0\nreynolds = 1e6\nreference_length = 1.0\n"
     )
     with_layers = mesher.run_project(layered, timeout=600)
     summary = with_layers.parts[0].layers
     assert isinstance(summary, mesher.LayersSummary), summary
-    assert summary.faces == with_layers.parts[0].triangles, summary
+    # The layers grow from the surface remeshed at the element size
+    # (Milestone 23), every face of it under the part's control, and join.
+    assert summary.faces == summary.controls[0].faces > with_layers.parts[0].triangles, summary
+    assert summary.joined and summary.prisms > 0 and summary.quality is not None, summary
+    # The mesh files hold the joined cells: prisms and their side quads.
+    layered_mesh = with_layers.mesh(numpy=False)
+    assert len(layered_mesh.prisms) == summary.prisms, (len(layered_mesh.prisms), summary.prisms)
+    assert len(layered_mesh.pyramids) == summary.pyramids
+    assert len(layered_mesh.tets) == summary.layer_tets + summary.core_tets
+    assert set(layered_mesh.prism_parts) == {0} and layered_mesh.parts == (with_layers.parts[0].name,)
+    assert len(layered_mesh.quads) == len(layered_mesh.quad_patches)
     assert isinstance(with_layers.config.layers[0], mesher.LayerControl)
     assert 2e-5 < summary.controls[0].first_height < 3e-5, summary
     broken = mesher.run_project(out / "broken.toml")

@@ -110,7 +110,7 @@ A part's `mesh` (`MeshSummary`) holds its tet and node counts, the kernel that m
 
 ## Reading meshes
 
-`report.mesh()`, or `mesher.read_mesh(path)` for an output directory or a `.meshb` file, reads the mesh back from the run's `mesh.meshb` (with `mesh_refs.txt`, which names its references). A run writes it only with `"meshb"` among its formats, and only with tets (libMeshb holds no polyhedra, so a run with `cells="dual"` writes none); `report.mesh()` raises `ValueError` for a run that did not, and `FileNotFoundError` when no part meshed.
+`report.mesh()`, or `mesher.read_mesh(path)` for an output directory or a `.meshb` file, reads the mesh back from the run's `mesh.meshb` (with `mesh_refs.txt`, which names its references). A run writes it only with `"meshb"` among its formats, and not with `cells="dual"` (libMeshb holds no polyhedra); `report.mesh()` raises `ValueError` for a run that did not, and `FileNotFoundError` when no part meshed.
 
 | `Mesh` field | |
 | --- | --- |
@@ -118,8 +118,11 @@ A part's `mesh` (`MeshSummary`) holds its tet and node counts, the kernel that m
 | `tets` | m × 4 indices into `points`, 0-based (int64) |
 | `tet_parts` | Per tetrahedron, its index in `parts` |
 | `parts` | The names of the parts that meshed |
-| `triangles` | k × 3: each boundary face once, its normal pointing out of its cell |
+| `prisms`, `prism_parts` | With boundary layers (Milestone 23): × 6 in Exodus order (a bottom triangle, then the top over it), and each one's part; empty without |
+| `pyramids`, `pyramid_parts` | × 5 (the base quad, then the apex), and each one's part |
+| `triangles` | k × 3: each boundary triangle once, its normal pointing out of its cell |
 | `triangle_patches` | Per triangle, its index in `patches` |
+| `quads`, `quad_patches` | Boundary quads (the prisms' sides beside the walls) × 4, outward, and each one's patch |
 | `patches` | The boundary's side sets that hold faces: each OBJ group, and `<part>_boundary` for faces in none (faces between two parts are internal, in no patch) |
 | `path` | The `.meshb` file read |
 | `part_tets(name)`, `patch_triangles(name)` | One part's tetrahedra, one patch's triangles (`KeyError` for an unknown name) |

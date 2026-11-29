@@ -38,6 +38,8 @@ fn column() -> Joined {
         layer_tets: 0,
         steiner_points: 0,
         coned_cells: 0,
+        pieces: Vec::new(),
+        steiner_columns: Vec::new(),
     }
 }
 

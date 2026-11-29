@@ -843,8 +843,9 @@ class LayersSummary:
     """The core's tets, joined to the layers."""
 
     joined: bool = False
-    """Whether the layers were joined to the tet core: false when the join
-    failed (`BL_JOIN_FAILED`) and the part keeps no layers.
+    """Whether the layers were joined to the tet core, so that the mesh
+    files hold the joined cells in place of the part's tets: false when
+    the join failed (`BL_JOIN_FAILED`) and the part keeps no layers.
     """
 
     layer_tets: int = 0
@@ -1051,11 +1052,12 @@ class Outcome(str, Enum):
 class OutputFormat(str, Enum):
     """A mesh file format the worker writes."""
 
-    #: Exodus II (`mesh.exo`): a `TETRA4` block per part (with `cells`
-    #: `dual`, an `NSIDED` face block and an `NFACED` element block), side
-    #: sets.
+    #: Exodus II (`mesh.exo`): a `TETRA4` block per part (with boundary
+    #: layers also `WEDGE6` and `PYRAMID5` blocks; with `cells` `dual`, an
+    #: `NSIDED` face block and an `NFACED` element block), side sets.
     EXODUS = "exodus"
-    #: Gmsh MSH 4.1 (`mesh.msh`); tetrahedra only.
+    #: Gmsh MSH 4.1 (`mesh.msh`): tetrahedra, and with boundary layers
+    #: prisms and pyramids; no polyhedra.
     GMSH = "gmsh"
     #: VTK unstructured grid (`mesh.vtu`).
     VTU = "vtu"
@@ -1066,9 +1068,10 @@ class OutputFormat(str, Enum):
     #: an interior face zone, a wall face zone per boundary patch. Not
     #: written by default.
     FLUENT = "fluent"
-    #: A libMeshb binary file (`mesh.meshb`): tetrahedra referenced by part,
-    #: boundary triangles by patch, with `mesh_refs.txt` naming each
-    #: reference; tetrahedra only. Not written by default.
+    #: A libMeshb binary file (`mesh.meshb`): tetrahedra (and with boundary
+    #: layers prisms and pyramids) referenced by part, boundary triangles
+    #: (and quads) by patch, with `mesh_refs.txt` naming each reference; no
+    #: polyhedra. Not written by default.
     MESHB = "meshb"
 
 

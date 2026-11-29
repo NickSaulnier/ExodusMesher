@@ -143,7 +143,7 @@ fn process(
         stage: Stage::VolumeMesh,
         fraction: 0.0,
     });
-    let meshes = mesh_parts(model, &repaired, &job.config, log).map_err(|e| e.0)?;
+    let mut meshes = mesh_parts(model, &repaired, &job.config, log).map_err(|e| e.0)?;
     // A part wrapped as the last resort (repair rung 3) has the wrap as its
     // repaired surface.
     let repaired: Vec<&RepairedPart> = repaired
@@ -162,19 +162,26 @@ fn process(
         .map(|r| mesher_core::features::part_features(model, r, &job.config))
         .collect();
     let mut layers: Vec<(u32, mesher_core::join::PartJoin)> = Vec::new();
+    // The joined cells, by part position, for the mesh files.
+    let mut joined_cells: Vec<(usize, mesher_core::join::JoinedCells)> = Vec::new();
     for (r, f) in repaired.iter().zip(&features) {
         if let Some(p) = report.parts.get_mut(r.part) {
             p.repair = Some(r.summary);
             p.features = Some(f.summary(&r.points));
-            if let Some(j) = mesher_core::join::part_join(model, r, &job.config, log) {
+            let meshed = meshes.meshed.iter().any(|m| m.part == r.part);
+            if let Some((j, cells)) =
+                mesher_core::join::part_join_cells(model, r, &job.config, meshed, log)
+            {
                 p.layers = Some(j.layers.summary.clone());
+                if let Some(c) = cells {
+                    joined_cells.push((r.part, c));
+                }
                 layers.push((r.part as u32 + 1, j));
             }
         }
     }
     // The boundary-layer prisms and pyramids joined to the core's tets, for
-    // inspection (the mesh files hold the tets as before until Milestone 23
-    // writes the joined mesh).
+    // inspection (the mesh files hold them too).
     let layers: Vec<(
         u32,
         &mesher_core::layers::PartLayerMesh,
@@ -243,6 +250,12 @@ fn process(
     if meshes.meshed.is_empty() {
         return Ok(files);
     }
+    // A part with its layers joined is written as the joined cells.
+    for (part, cells) in joined_cells {
+        if let Some(m) = meshes.meshed.iter_mut().find(|m| m.part == part) {
+            m.layers = Some(cells);
+        }
+    }
     let mesh = assemble(&meshes.meshed);
     let config = &job.config;
     // Milestone 21: under `cells` `dual`, the files hold each part's dual
@@ -298,6 +311,7 @@ fn process(
         files.push((MESH_MESHB_REFS_FILE.to_owned(), m.refs.into_bytes()));
     }
     if config.writes(OutputFormat::Exodus) {
+        let mesh = mesher_core::volume::with_layer_tops(&meshes.meshed, mesh);
         write_mesh_exodus(job, Cells::Tets(&mesh), &meshes.meshed, log);
     }
     Ok(files)
@@ -396,11 +410,26 @@ fn write_mesh_exodus(job: &Job, cells: Cells<'_>, parts: &[MeshedPart], log: &mu
             mesher_core::Kernel::Stuffing => "isosurface stuffing",
             mesher_core::Kernel::Exact => "exact constrained Delaunay",
         };
-        match &cells {
-            Cells::Tets(_) => format!("block {}: {} tets ({kernel})", p.name, p.tets.len()),
-            Cells::Poly(poly) => {
+        match (&cells, &p.layers) {
+            (Cells::Tets(_), Some(j)) => format!(
+                "block {}: {} tets, {} prisms, {} pyramids (boundary layers joined to a {kernel} core)",
+                p.name,
+                j.tets.len(),
+                j.wedges.len(),
+                j.pyramids.len()
+            ),
+            (Cells::Tets(_), None) => format!("block {}: {} tets ({kernel})", p.name, p.tets.len()),
+            (Cells::Poly(poly), _) => {
                 let n = poly.faces.zones.get(b).map_or(0, |z| z.count);
-                if n == p.tets.len() {
+                if let Some(j) = &p.layers {
+                    format!(
+                        "block {}: {n} polyhedra, {} tets, {} prisms and {} pyramids with boundary layers ({kernel} core; no dual)",
+                        p.name,
+                        j.tets.len(),
+                        j.wedges.len(),
+                        j.pyramids.len()
+                    )
+                } else if n == p.tets.len() {
                     format!(
                         "block {}: {n} tets as polyhedra ({kernel}; no dual)",
                         p.name

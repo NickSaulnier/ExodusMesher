@@ -2,8 +2,9 @@
 //! worker writes (`mesh.meshb`, with `mesh_refs.txt` naming its
 //! references), as flat arrays for Python.
 //!
-//! Tetrahedra carry their part, boundary triangles their patch, each as an
-//! index into the names; vertex numbers become 0-based. Names come from the
+//! Cells (tetrahedra, and with boundary layers prisms and pyramids) carry
+//! their part, boundary faces (triangles, and quads on the prisms) their
+//! patch, each as an index into the names; vertex numbers become 0-based. Names come from the
 //! references file beside the mesh (`<stem>_refs.txt`, so `mesh_refs.txt`
 //! for `mesh.meshb`); a reference it does not name (or a file without one)
 //! is `ref<k>`. Parts and patches are in order of their reference numbers.
@@ -21,10 +22,19 @@ pub struct MeshData {
     pub tets: Vec<[u32; 4]>,
     /// Per tetrahedron: its index in `parts`.
     pub tet_parts: Vec<u32>,
+    /// Prisms (Exodus order: a bottom triangle, then the top over it) and
+    /// pyramids (the base quad, then the apex), each with its part.
+    pub prisms: Vec<[u32; 6]>,
+    pub prism_parts: Vec<u32>,
+    pub pyramids: Vec<[u32; 5]>,
+    pub pyramid_parts: Vec<u32>,
     pub parts: Vec<String>,
     pub triangles: Vec<[u32; 3]>,
     /// Per boundary triangle: its index in `patches`.
     pub triangle_patches: Vec<u32>,
+    /// Boundary quads (the prisms' sides), each with its patch.
+    pub quads: Vec<[u32; 4]>,
+    pub quad_patches: Vec<u32>,
     pub patches: Vec<String>,
 }
 
@@ -134,25 +144,50 @@ fn convert(file: &MeshbFile, refs: &str) -> Result<MeshData, String> {
         }
         u32::try_from(v - 1).map_err(|_| format!("vertex number {v} beyond 32 bits"))
     };
-    let mut tets = Vec::with_capacity(file.tetrahedra.len());
-    for (t, _) in &file.tetrahedra {
-        tets.push([vertex(t[0])?, vertex(t[1])?, vertex(t[2])?, vertex(t[3])?]);
+    fn zero_based<const N: usize>(
+        rows: &[([u64; N], i64)],
+        vertex: &dyn Fn(u64) -> Result<u32, String>,
+    ) -> Result<Vec<[u32; N]>, String> {
+        rows.iter()
+            .map(|(row, _)| {
+                let mut out = [0u32; N];
+                for (slot, &v) in out.iter_mut().zip(row) {
+                    *slot = vertex(v)?;
+                }
+                Ok(out)
+            })
+            .collect()
     }
-    let mut triangles = Vec::with_capacity(file.triangles.len());
-    for (t, _) in &file.triangles {
-        triangles.push([vertex(t[0])?, vertex(t[1])?, vertex(t[2])?]);
+    fn refs_of<const N: usize>(rows: &[([u64; N], i64)]) -> Vec<i64> {
+        rows.iter().map(|(_, r)| *r).collect()
     }
-    let tet_refs: Vec<i64> = file.tetrahedra.iter().map(|(_, r)| *r).collect();
-    let tri_refs: Vec<i64> = file.triangles.iter().map(|(_, r)| *r).collect();
-    let (tet_parts, parts) = groups(&tet_refs, &names(refs, "tetrahedra"));
-    let (triangle_patches, patches) = groups(&tri_refs, &names(refs, "triangles"));
+    // A block's prisms and pyramids share its tetrahedra's reference, and
+    // a patch's quads its triangles': one numbering of the names for each.
+    let cell_refs: Vec<i64> = [
+        refs_of(&file.tetrahedra),
+        refs_of(&file.prisms),
+        refs_of(&file.pyramids),
+    ]
+    .concat();
+    let (mut cell_parts, parts) = groups(&cell_refs, &names(refs, "tetrahedra"));
+    let pyramid_parts = cell_parts.split_off(file.tetrahedra.len() + file.prisms.len());
+    let prism_parts = cell_parts.split_off(file.tetrahedra.len());
+    let face_refs: Vec<i64> = [refs_of(&file.triangles), refs_of(&file.quadrilaterals)].concat();
+    let (mut triangle_patches, patches) = groups(&face_refs, &names(refs, "triangles"));
+    let quad_patches = triangle_patches.split_off(file.triangles.len());
     Ok(MeshData {
         points: file.vertices.clone(),
-        tets,
-        tet_parts,
+        tets: zero_based(&file.tetrahedra, &vertex)?,
+        tet_parts: cell_parts,
+        prisms: zero_based(&file.prisms, &vertex)?,
+        prism_parts,
+        pyramids: zero_based(&file.pyramids, &vertex)?,
+        pyramid_parts,
         parts,
-        triangles,
+        triangles: zero_based(&file.triangles, &vertex)?,
         triangle_patches,
+        quads: zero_based(&file.quadrilaterals, &vertex)?,
+        quad_patches,
         patches,
     })
 }
@@ -227,6 +262,74 @@ mod tests {
         for t in &m.triangles {
             assert!(t.iter().all(|&v| (v as usize) < m.points.len()));
         }
+    }
+
+    #[test]
+    fn prisms_pyramids_and_quads_read_back_with_their_groups() {
+        // A prism on the unit right triangle, a pyramid on its side quad
+        // over y = 0 (apex below), and a tet on the pyramid's far triangle.
+        let mut mesh = VolumeMesh {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [0.5, -1.0, 0.5],
+                [0.0, -1.0, 0.0],
+            ],
+            blocks: vec![Block {
+                name: "layered".into(),
+                tets: vec![[0, 7, 6, 3]],
+                wedges: vec![[0, 1, 2, 3, 4, 5]],
+                pyramids: vec![[0, 1, 4, 3, 6]],
+            }],
+            side_sets: Vec::new(),
+        };
+        let cells: Vec<_> = mesh.elements().collect();
+        assert!(
+            cells.iter().all(|c| c.is_valid(&mesh.points) == Some(true)),
+            "{cells:?}"
+        );
+        mesh.add_boundary_side_sets();
+        // The prism's bottom (side 4) its own patch.
+        mesh.side_sets.push(SideSet {
+            name: "floor".into(),
+            sides: vec![(1, 4)],
+        });
+        let written = mesher_io::meshb::meshb(&mesh).unwrap();
+        let m = mesh_from_bytes(&written.bytes, &written.refs).unwrap();
+        assert_eq!((m.tets.len(), m.prisms.len(), m.pyramids.len()), (1, 1, 1));
+        assert_eq!(m.parts, vec!["layered"]);
+        assert_eq!(
+            (
+                m.tet_parts.clone(),
+                m.prism_parts.clone(),
+                m.pyramid_parts.clone()
+            ),
+            (vec![0], vec![0], vec![0])
+        );
+        // The boundary as the face view has it: triangles and quads.
+        let f = mesh.faces().unwrap();
+        let boundary: Vec<&[u32]> = (f.internal()..f.faces.len())
+            .map(|k| f.faces.get(k))
+            .collect();
+        let quads = boundary.iter().filter(|n| n.len() == 4).count();
+        assert_eq!(m.quads.len(), quads);
+        assert_eq!(m.triangles.len() + m.quads.len(), boundary.len());
+        assert_eq!(m.quad_patches.len(), m.quads.len());
+        let floor = m.patches.iter().position(|p| p == "floor").unwrap() as u32;
+        assert_eq!(
+            m.triangle_patches.iter().filter(|&&p| p == floor).count(),
+            1
+        );
+        assert!(
+            m.quad_patches
+                .iter()
+                .all(|&p| m.patches[p as usize] == "layered_boundary")
+        );
+        assert_eq!(m.prisms[0], [0, 1, 2, 3, 4, 5]);
     }
 
     #[test]
