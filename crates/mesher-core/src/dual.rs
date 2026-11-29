@@ -59,7 +59,7 @@ pub struct Dual {
 /// accepts has none of these.
 pub fn dual(mesh: &VolumeMesh) -> Result<Dual, MeshProblem> {
     let tf = mesh.faces()?;
-    let tets: Vec<[u32; 4]> = mesh.elements().collect();
+    let tets: Vec<[u32; 4]> = mesh.tets().collect();
     let np = mesh.points.len();
 
     let mut block_of = vec![u32::MAX; np];
@@ -1250,6 +1250,7 @@ mod tests {
             blocks: vec![Block {
                 name: "b".into(),
                 tets,
+                ..Block::default()
             }],
             side_sets: Vec::new(),
         };
@@ -1366,10 +1367,12 @@ mod tests {
                 Block {
                     name: "a".into(),
                     tets: vec![[0, 1, 2, 3]],
+                    ..Block::default()
                 },
                 Block {
                     name: "b".into(),
                     tets: vec![[4, 5, 6, 7]],
+                    ..Block::default()
                 },
             ],
             side_sets: Vec::new(),

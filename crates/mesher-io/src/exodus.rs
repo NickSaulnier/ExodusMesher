@@ -6,8 +6,12 @@
 //! - global attributes `api_version`, `version`, `floating_point_word_size`
 //!   (8), `file_size` (1), `maximum_name_length` (32), `int64_status` (0), `title`;
 //! - `coordx`/`coordy`/`coordz` and `coor_names`;
-//! - one element block per part: `connect<i>` (1-based node numbers, attribute
-//!   `elem_type = "TETRA4"`), with `eb_status`, `eb_prop1` (IDs) and `eb_names`;
+//! - one element block per part and cell type: `connect<i>` (1-based node
+//!   numbers, attribute `elem_type`: `TETRA4` for a part's tetrahedra, named
+//!   as the part, `WEDGE6` for its boundary-layer prisms, `<part>_layers`,
+//!   and `PYRAMID5` for its pyramids, `<part>_pyramids`; a part's are
+//!   consecutive, so the global element numbers are the mesh's), with
+//!   `eb_status`, `eb_prop1` (IDs) and `eb_names`;
 //!   for a polyhedral mesh ([`write_exodus_poly`]), an `NFACED` block per
 //!   part (`facconn<i>`, 1-based face numbers, and `ebepecnt<i>`, faces per
 //!   element) with an `NSIDED` face block of its faces (`fbconn<i>`, 1-based
@@ -15,7 +19,7 @@
 //!   `fa_status`, `fa_prop1`, `fa_names`), as the Exodus library defines
 //!   them;
 //! - side sets: `elem_ss<i>` (1-based global element numbers) and `side_ss<i>`
-//!   (Exodus TETRA4 side ordinals; for polyhedra a face's 1-based place in
+//!   (Exodus side ordinals of each element's type; for polyhedra a face's 1-based place in
 //!   its element's list), with `ss_status`, `ss_prop1`, `ss_names`;
 //! - a node set mirroring each side set: `node_ns<i>`, `ns_status`,
 //!   `ns_prop1`, `ns_names`;
@@ -27,7 +31,7 @@
 
 use std::path::Path;
 
-use mesher_core::mesh::{PolyMesh, VolumeMesh, tet_side_nodes};
+use mesher_core::mesh::{CellType, PolyMesh, VolumeMesh};
 use mesher_core::{Action, DefectCode, Outcome, Record, RecordLog, Stage};
 use netcdf3::{DataSet, FileWriter, Version};
 
@@ -88,7 +92,8 @@ fn write_err(e: impl std::fmt::Debug) -> ExodusError {
 #[derive(Debug, Clone, Copy)]
 pub struct Sizes {
     pub nodes: u64,
-    /// Elements per block.
+    /// The nodes listed by the largest block's connectivity (elements times
+    /// nodes per element).
     pub largest_block: u64,
     pub largest_side_set: u64,
     pub largest_node_set: u64,
@@ -103,7 +108,7 @@ pub struct Sizes {
 pub fn check_capacity(s: Sizes) -> Result<(), ExodusError> {
     let checks = [
         ("coordx", s.nodes, 8),
-        ("connect", s.largest_block, 16),
+        ("connect", s.largest_block, 4),
         ("elem_ss", s.largest_side_set, 4),
         ("node_ns", s.largest_node_set, 4),
         ("fbconn", s.largest_face_block_nodes, 4),
@@ -162,9 +167,10 @@ fn i32s(values: impl IntoIterator<Item = u64>) -> Vec<i32> {
 }
 
 /// An element block for [`write_model`].
-enum BlockData<'a> {
-    /// `TETRA4` connectivity, 0-based nodes.
-    Tets(&'a [[u32; 4]]),
+enum BlockData {
+    /// A block of one standard type: its connectivity, 0-based nodes, the
+    /// type's number per element.
+    Cells { kind: CellType, nodes: Vec<u32> },
     /// An `NFACED` block with its `NSIDED` face block: the faces' nodes
     /// (0-based) and counts, each element's faces (1-based global face
     /// numbers) and counts.
@@ -176,10 +182,10 @@ enum BlockData<'a> {
     },
 }
 
-impl BlockData<'_> {
+impl BlockData {
     fn len(&self) -> usize {
         match self {
-            BlockData::Tets(t) => t.len(),
+            BlockData::Cells { kind, nodes } => nodes.len() / kind.nodes(),
             BlockData::Polyhedra { element_counts, .. } => element_counts.len(),
         }
     }
@@ -190,7 +196,7 @@ impl BlockData<'_> {
 /// set.
 struct Model<'a> {
     points: &'a [mesher_geom::Point3],
-    blocks: Vec<(&'a str, BlockData<'a>)>,
+    blocks: Vec<(String, BlockData)>,
     side_sets: Vec<(&'a str, Vec<(u32, u32)>)>,
     node_sets: Vec<Vec<u32>>,
 }
@@ -203,7 +209,7 @@ pub fn write_exodus(
     log: &mut RecordLog,
 ) -> Result<(), ExodusError> {
     // Node sets mirror side sets: the distinct nodes of each set's faces.
-    let elements: Vec<[u32; 4]> = mesh.elements().collect();
+    let elements: Vec<_> = mesh.elements().collect();
     let node_sets: Vec<Vec<u32>> = mesh
         .side_sets
         .iter()
@@ -211,8 +217,8 @@ pub fn write_exodus(
             let mut nodes: Vec<u32> = set
                 .sides
                 .iter()
-                .filter_map(|&(e, s)| elements.get(e as usize).and_then(|&t| tet_side_nodes(t, s)))
-                .flatten()
+                .filter_map(|&(e, s)| elements.get(e as usize).and_then(|c| c.side(s)))
+                .flat_map(|f| f.nodes().to_vec())
                 .collect();
             nodes.sort_unstable();
             nodes.dedup();
@@ -224,7 +230,16 @@ pub fn write_exodus(
         blocks: mesh
             .blocks
             .iter()
-            .map(|b| (b.name.as_str(), BlockData::Tets(&b.tets)))
+            .flat_map(|b| {
+                b.type_names().into_iter().map(move |(kind, name)| {
+                    let nodes: Vec<u32> = match kind {
+                        CellType::Tetrahedron => b.tets.iter().flatten().copied().collect(),
+                        CellType::Wedge => b.wedges.iter().flatten().copied().collect(),
+                        CellType::Pyramid => b.pyramids.iter().flatten().copied().collect(),
+                    };
+                    (name, BlockData::Cells { kind, nodes })
+                })
+            })
             .collect(),
         side_sets: mesh
             .side_sets
@@ -280,7 +295,7 @@ pub fn write_exodus_poly(
             next += 1;
         }
     }
-    let blocks: Vec<(&str, BlockData<'_>)> = f
+    let blocks: Vec<(String, BlockData)> = f
         .zones
         .iter()
         .zip(&block_faces)
@@ -300,7 +315,7 @@ pub fn write_exodus_poly(
                 element_counts.push(list.len() as u32);
             }
             (
-                zn.name.as_str(),
+                zn.name.clone(),
                 BlockData::Polyhedra {
                     face_nodes,
                     face_counts,
@@ -386,8 +401,10 @@ fn write_model(
         largest_block: mesh
             .blocks
             .iter()
-            .filter(|(_, b)| matches!(b, BlockData::Tets(_)))
-            .map(|(_, b)| b.len() as u64)
+            .filter_map(|(_, b)| match b {
+                BlockData::Cells { nodes, .. } => Some(nodes.len() as u64),
+                BlockData::Polyhedra { .. } => None,
+            })
             .max()
             .unwrap_or(0),
         largest_side_set: mesh
@@ -484,15 +501,15 @@ fn write_model(
         }
         let k = i + 1;
         match block {
-            BlockData::Tets(tets) => {
-                def(ds.add_fixed_dim(format!("num_el_in_blk{k}"), tets.len()))?;
-                def(ds.add_fixed_dim(format!("num_nod_per_el{k}"), 4))?;
+            BlockData::Cells { kind, .. } => {
+                def(ds.add_fixed_dim(format!("num_el_in_blk{k}"), block.len()))?;
+                def(ds.add_fixed_dim(format!("num_nod_per_el{k}"), kind.nodes()))?;
                 let connect = format!("connect{k}");
                 def(ds.add_var_i32(
                     &connect,
                     &[format!("num_el_in_blk{k}"), format!("num_nod_per_el{k}")],
                 ))?;
-                def(ds.add_var_attr_string(&connect, "elem_type", "TETRA4"))?;
+                def(ds.add_var_attr_string(&connect, "elem_type", kind.exodus_name()))?;
             }
             BlockData::Polyhedra {
                 face_nodes,
@@ -591,8 +608,8 @@ fn write_model(
         }
         let k = i + 1;
         match block {
-            BlockData::Tets(tets) => {
-                let conn = i32s(tets.iter().flatten().map(|&v| u64::from(v) + 1));
+            BlockData::Cells { nodes, .. } => {
+                let conn = i32s(nodes.iter().map(|&v| u64::from(v) + 1));
                 put(w.write_var_i32(&format!("connect{k}"), &conn))?;
             }
             BlockData::Polyhedra {
@@ -678,7 +695,7 @@ mod tests {
     fn capacity_limits() {
         let ok = Sizes {
             nodes: 1_000_000,
-            largest_block: 5_000_000,
+            largest_block: 20_000_000,
             largest_side_set: 100_000,
             largest_node_set: 50_000,
             largest_face_block_nodes: 0,
@@ -687,7 +704,7 @@ mod tests {
         assert!(check_capacity(ok).is_ok());
         // 300 million tets need 4.8 GB of connectivity.
         let big = Sizes {
-            largest_block: 300_000_000,
+            largest_block: 1_200_000_000,
             ..ok
         };
         assert_eq!(

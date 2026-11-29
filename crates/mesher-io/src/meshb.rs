@@ -14,15 +14,19 @@
 //! | 4 | 64-bit | 64-bit | 64-bit |
 //!
 //! `Dimension` (3) holds one integer; `Vertices` (4) a count, then per
-//! vertex its coordinates and a reference; `Triangles` (6) and `Tetrahedra`
-//! (8) a count, then per element its 1-based vertex numbers and a reference.
+//! vertex its coordinates and a reference; `Triangles` (6),
+//! `Quadrilaterals` (7), `Tetrahedra` (8), `Prisms` (9) and `Pyramids` (49)
+//! a count, then per element its 1-based vertex numbers and a reference
+//! (the codes are libMeshb's `GmfKwdCod`).
 //!
 //! The writer writes little-endian, version 2 when every position fits 32
 //! bits, else 3 (4 if a count did not fit 32 bits): `Dimension` 3, the
-//! points cells use (reference 0), the tetrahedra (reference: the block's
-//! 1-based number) and the boundary triangles out of the mesh (reference:
-//! the [`FaceMesh`] patch's 1-based number). The format has no names, so
-//! [`Meshb::refs`] lists what each reference is (`mesh_refs.txt`).
+//! points cells use (reference 0), the boundary triangles and quads out of
+//! the mesh (reference: the [`FaceMesh`] patch's 1-based number), and the
+//! tetrahedra, prisms and pyramids (reference: the block's 1-based number;
+//! nodes in our order, which is Exodus's); keywords with no elements are
+//! left out, but for `Triangles` and `Tetrahedra`. The format has no names,
+//! so [`Meshb::refs`] lists what each reference is (`mesh_refs.txt`).
 //!
 //! The reader takes any version and byte order. As input, a file's
 //! triangles are the surface, their references its groups (`ref<k>`), which
@@ -34,7 +38,7 @@
 
 use std::fmt::Write as _;
 
-use mesher_core::mesh::{FaceMesh, MeshProblem, VolumeMesh};
+use mesher_core::mesh::{CellType, FaceMesh, MeshProblem, VolumeMesh};
 use mesher_core::model::{Polygon, SurfaceModel, Triangle};
 use mesher_core::{Action, DefectCode, Outcome, Record, RecordLog, Severity, Stage};
 
@@ -44,15 +48,19 @@ use crate::shared::used_points;
 pub const KW_DIMENSION: u32 = 3;
 pub const KW_VERTICES: u32 = 4;
 pub const KW_TRIANGLES: u32 = 6;
+pub const KW_QUADRILATERALS: u32 = 7;
 pub const KW_TETRAHEDRA: u32 = 8;
+pub const KW_PRISMS: u32 = 9;
+pub const KW_PYRAMIDS: u32 = 49;
 pub const KW_END: u32 = 54;
 
 /// What the writer produces: the file, and the meaning of its references.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Meshb {
     pub bytes: Vec<u8>,
-    /// One line per reference: `tetrahedra <ref> <block>` and
-    /// `triangles <ref> <patch>`.
+    /// One line per reference: `tetrahedra <ref> <block>` (a block's
+    /// prisms and pyramids share its reference) and `triangles <ref>
+    /// <patch>` (a patch's quads share its reference).
     pub refs: String,
     pub version: u32,
 }
@@ -140,15 +148,35 @@ pub fn meshb(mesh: &VolumeMesh) -> Result<Meshb, MeshProblem> {
 
 fn render(mesh: &VolumeMesh, f: &FaceMesh) -> Meshb {
     let (new, kept) = used_points(mesh.points.len(), f);
-    let boundary = f.faces.len() - f.internal();
-    let tets = mesh.element_count();
-    let largest = kept.len().max(boundary).max(tets) as u64;
+    let boundary = f.internal()..f.faces.len();
+    let tris = boundary
+        .clone()
+        .filter(|&k| f.faces.get(k).len() == 3)
+        .count();
+    let quads = boundary.len() - tris;
+    let count = |kind: CellType| mesh.blocks.iter().map(|b| b.count(kind)).sum::<usize>();
+    let (tets, prisms, pyramids) = (
+        count(CellType::Tetrahedron),
+        count(CellType::Wedge),
+        count(CellType::Pyramid),
+    );
+    let largest = [kept.len(), tris, quads, tets, prisms, pyramids]
+        .into_iter()
+        .max()
+        .unwrap_or(0) as u64;
+    // A keyword of `n` elements of `k` nodes: its count and, per element,
+    // the nodes and a reference.
+    let section = |s: Sizes, n: usize, k: usize| 4 + s.pos + s.int + n * (k + 1) * s.int;
+    let optional = |s: Sizes, n: usize, k: usize| if n > 0 { section(s, n, k) } else { 0 };
     let size = |s: Sizes| {
         let header = 4 + s.pos;
         8 + (header + s.int)
             + (header + s.int + kept.len() * (3 * s.real + s.int))
-            + (header + s.int + boundary * 4 * s.int)
-            + (header + s.int + tets * 5 * s.int)
+            + section(s, tris, 3)
+            + optional(s, quads, 4)
+            + section(s, tets, 4)
+            + optional(s, prisms, 6)
+            + optional(s, pyramids, 5)
             + header
     };
     let (version, s): (u32, Sizes) = if largest > i32::MAX as u64 {
@@ -177,25 +205,43 @@ fn render(mesh: &VolumeMesh, f: &FaceMesh) -> Meshb {
     }
     let node = |v: u32| u64::from(new.get(v as usize).copied().unwrap_or(0)) + 1;
 
-    w.keyword(KW_TRIANGLES, s.int + boundary * 4 * s.int);
-    w.int(boundary as u64);
-    for (r, p) in f.patches.iter().enumerate() {
-        for k in p.start..p.start + p.count {
-            for &v in f.faces.get(k) {
-                w.int(node(v));
+    for (code, k, n) in [(KW_TRIANGLES, 3, tris), (KW_QUADRILATERALS, 4, quads)] {
+        if n == 0 && code != KW_TRIANGLES {
+            continue;
+        }
+        w.keyword(code, s.int + n * (k + 1) * s.int);
+        w.int(n as u64);
+        for (r, p) in f.patches.iter().enumerate() {
+            for q in p.start..p.start + p.count {
+                let face = f.faces.get(q);
+                if face.len() != k {
+                    continue;
+                }
+                for &v in face {
+                    w.int(node(v));
+                }
+                w.int(r as u64 + 1);
             }
-            w.int(r as u64 + 1);
         }
     }
 
-    w.keyword(KW_TETRAHEDRA, s.int + tets * 5 * s.int);
-    w.int(tets as u64);
-    for (r, b) in mesh.blocks.iter().enumerate() {
-        for t in &b.tets {
-            for &v in t {
-                w.int(node(v));
+    for (code, kind, n) in [
+        (KW_TETRAHEDRA, CellType::Tetrahedron, tets),
+        (KW_PRISMS, CellType::Wedge, prisms),
+        (KW_PYRAMIDS, CellType::Pyramid, pyramids),
+    ] {
+        if n == 0 && code != KW_TETRAHEDRA {
+            continue;
+        }
+        w.keyword(code, s.int + n * (kind.nodes() + 1) * s.int);
+        w.int(n as u64);
+        for (r, b) in mesh.blocks.iter().enumerate() {
+            for c in b.cells().filter(|c| c.kind() == kind) {
+                for &v in c.nodes() {
+                    w.int(node(v));
+                }
+                w.int(r as u64 + 1);
             }
-            w.int(r as u64 + 1);
         }
     }
     w.keyword(KW_END, 0);
@@ -222,7 +268,10 @@ pub struct MeshbFile {
     pub vertices: Vec<[f64; 3]>,
     pub vertex_refs: Vec<i64>,
     pub triangles: Vec<([u64; 3], i64)>,
+    pub quadrilaterals: Vec<([u64; 4], i64)>,
     pub tetrahedra: Vec<([u64; 4], i64)>,
+    pub prisms: Vec<([u64; 6], i64)>,
+    pub pyramids: Vec<([u64; 5], i64)>,
     /// Keywords read past: code and, where it has one, count.
     pub skipped: Vec<(u32, u64)>,
 }
@@ -351,23 +400,31 @@ fn read_into(bytes: &[u8], file: &mut MeshbFile) -> Result<(), MeshbError> {
                         .push(r.int(s.int).ok_or_else(|| truncated(&r))?);
                 }
             }
-            KW_TRIANGLES | KW_TETRAHEDRA => {
-                let k = if code == KW_TRIANGLES { 3 } else { 4 };
+            KW_TRIANGLES | KW_QUADRILATERALS | KW_TETRAHEDRA | KW_PRISMS | KW_PYRAMIDS => {
+                let k = match code {
+                    KW_TRIANGLES => 3,
+                    KW_QUADRILATERALS | KW_TETRAHEDRA => 4,
+                    KW_PYRAMIDS => 5,
+                    _ => 6,
+                };
                 let n = count(&mut r)?;
                 if n.saturating_mul((k + 1) * s.int) > bytes.len() - r.at.min(bytes.len()) {
                     return Err(truncated(&r));
                 }
                 for _ in 0..n {
-                    let mut v = [0u64; 4];
+                    let mut v = [0u64; 6];
                     for x in v.iter_mut().take(k) {
                         // Negative numbers become 0, never a vertex.
                         *x = u64::try_from(r.int(s.int).ok_or_else(|| truncated(&r))?).unwrap_or(0);
                     }
                     let reference = r.int(s.int).ok_or_else(|| truncated(&r))?;
-                    if k == 3 {
-                        file.triangles.push(([v[0], v[1], v[2]], reference));
-                    } else {
-                        file.tetrahedra.push((v, reference));
+                    let [a, b, c, d, e, _] = v;
+                    match code {
+                        KW_TRIANGLES => file.triangles.push(([a, b, c], reference)),
+                        KW_QUADRILATERALS => file.quadrilaterals.push(([a, b, c, d], reference)),
+                        KW_TETRAHEDRA => file.tetrahedra.push(([a, b, c, d], reference)),
+                        KW_PYRAMIDS => file.pyramids.push(([a, b, c, d, e], reference)),
+                        _ => file.prisms.push((v, reference)),
                     }
                 }
             }
@@ -392,9 +449,10 @@ fn read_into(bytes: &[u8], file: &mut MeshbFile) -> Result<(), MeshbError> {
 fn keyword_name(code: u32) -> String {
     match code {
         5 => "edges".to_owned(),
-        7 => "quadrilaterals".to_owned(),
+        KW_QUADRILATERALS => "quadrilaterals".to_owned(),
         KW_TETRAHEDRA => "tetrahedra".to_owned(),
-        9 => "prisms".to_owned(),
+        KW_PRISMS => "prisms".to_owned(),
+        KW_PYRAMIDS => "pyramids".to_owned(),
         10 => "hexahedra".to_owned(),
         c => format!("keyword {c}"),
     }
@@ -471,8 +529,15 @@ pub fn parse_meshb(bytes: &[u8], log: &mut RecordLog) -> SurfaceModel {
         });
     }
     let mut skipped = file.skipped.clone();
-    if !file.tetrahedra.is_empty() {
-        skipped.push((KW_TETRAHEDRA, file.tetrahedra.len() as u64));
+    for (code, n) in [
+        (KW_QUADRILATERALS, file.quadrilaterals.len()),
+        (KW_TETRAHEDRA, file.tetrahedra.len()),
+        (KW_PRISMS, file.prisms.len()),
+        (KW_PYRAMIDS, file.pyramids.len()),
+    ] {
+        if n > 0 {
+            skipped.push((code, n as u64));
+        }
     }
     for (code, count) in skipped {
         log.push(
@@ -515,6 +580,7 @@ mod tests {
             blocks: vec![Block {
                 name: "b".into(),
                 tets: vec![[0, 1, 2, 3], [1, 4, 2, 3]],
+                ..Block::default()
             }],
             side_sets: Vec::new(),
         };

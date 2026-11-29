@@ -7,10 +7,21 @@
 
 use std::fmt::Write as _;
 
-use mesher_core::mesh::{PolyMesh, VolumeMesh};
+use mesher_core::mesh::{CellType, PolyMesh, VolumeMesh};
 
 const VTK_TETRA: u8 = 10;
 const VTK_WEDGE: u8 = 13;
+const VTK_PYRAMID: u8 = 14;
+
+/// The VTK cell type of a cell: VTK's tetrahedron, wedge and pyramid take
+/// their nodes in our (Exodus's) order.
+fn vtk_type(kind: CellType) -> u8 {
+    match kind {
+        CellType::Tetrahedron => VTK_TETRA,
+        CellType::Wedge => VTK_WEDGE,
+        CellType::Pyramid => VTK_PYRAMID,
+    }
+}
 const VTK_POLYHEDRON: u8 = 42;
 
 /// One part's boundary-layer prisms, for [`vtu_layers_text`].
@@ -125,7 +136,9 @@ pub fn vtu_layers_text(parts: &[LayerPart<'_>]) -> String {
     s
 }
 
-/// Render `mesh` as .vtu text. Deterministic.
+/// Render `mesh` as .vtu text: tetrahedra, wedges (`VTK_WEDGE`, 13) and
+/// pyramids (`VTK_PYRAMID`, 14) in global element order, each cell's
+/// 1-based block in `block`. Deterministic.
 #[must_use]
 pub fn vtu_text(mesh: &VolumeMesh) -> String {
     let n_cells = mesh.element_count();
@@ -158,24 +171,28 @@ pub fn vtu_text(mesh: &VolumeMesh) -> String {
         s,
         r#"        <DataArray type="Int64" Name="connectivity" format="ascii">"#
     );
-    for t in mesh.elements() {
-        let _ = write!(s, " {} {} {} {}", t[0], t[1], t[2], t[3]);
+    for c in mesh.elements() {
+        for &v in c.nodes() {
+            let _ = write!(s, " {v}");
+        }
     }
     let _ = writeln!(s, " </DataArray>");
     let _ = write!(
         s,
         r#"        <DataArray type="Int64" Name="offsets" format="ascii">"#
     );
-    for k in 1..=n_cells {
-        let _ = write!(s, " {}", 4 * k);
+    let mut end = 0usize;
+    for c in mesh.elements() {
+        end += c.nodes().len();
+        let _ = write!(s, " {end}");
     }
     let _ = writeln!(s, " </DataArray>");
     let _ = write!(
         s,
         r#"        <DataArray type="UInt8" Name="types" format="ascii">"#
     );
-    for _ in 0..n_cells {
-        let _ = write!(s, " {VTK_TETRA}");
+    for c in mesh.elements() {
+        let _ = write!(s, " {}", vtk_type(c.kind()));
     }
     let _ = writeln!(s, " </DataArray>");
     let _ = writeln!(s, "      </Cells>");
@@ -186,7 +203,7 @@ pub fn vtu_text(mesh: &VolumeMesh) -> String {
         r#"        <DataArray type="Int32" Name="block" format="ascii">"#
     );
     for (i, block) in mesh.blocks.iter().enumerate() {
-        for _ in &block.tets {
+        for _ in 0..block.len() {
             let _ = write!(s, " {}", i + 1);
         }
     }

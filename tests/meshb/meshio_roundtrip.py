@@ -7,8 +7,9 @@ case:
 
 1. meshio reads `mesh.meshb`; its points must equal the case's
    `constant/polyMesh/points` exactly (the same points in the same order), its
-   tetrahedra count the case's cells, per reference each cell zone's in order,
-   and its triangles the boundary faces, per reference each patch's in order.
+   cells (tetrahedra, prisms and pyramids) the case's, per reference each cell
+   zone's in order, and its boundary faces (triangles and quads) the case's,
+   per reference each patch's in order.
 2. meshio writes what it read as `meshio.meshb`, which the Rust test
    `tests/synthetic/tests/meshb_meshio.rs` reads with our reader and compares
    with `mesh.meshb` (run it with MESHB_MESHIO_DIR=<root>).
@@ -50,10 +51,10 @@ def zone_sizes(case):
     return [int(v) for v in re.findall(r"cellLabels List<label> (\d+)", body(case / "constant/polyMesh/cellZones"))]
 
 
-def by_ref(mesh, cell_type):
+def by_ref(mesh, cell_types):
     counts = collections.Counter()
     for block, refs in zip(mesh.cells, mesh.cell_data.get("medit:ref", [])):
-        if block.type == cell_type:
+        if block.type in cell_types:
             counts.update(int(r) for r in refs)
     return [counts[r] for r in range(1, max(counts, default=0) + 1)]
 
@@ -65,13 +66,13 @@ def check(case):
     if mesh.points.shape != points.shape or not np.array_equal(mesh.points, points):
         problems.append(f"points differ ({mesh.points.shape} against {points.shape})")
     zones = zone_sizes(case)
-    tets = by_ref(mesh, "tetra")
+    tets = by_ref(mesh, ("tetra", "wedge", "pyramid"))
     if tets != zones[: len(tets)] or sum(tets) != sum(zones):
-        problems.append(f"tetrahedra per reference {tets}, cell zones {zones}")
+        problems.append(f"cells per reference {tets}, cell zones {zones}")
     patches = foam_counts(case, "constant/polyMesh/boundary", "nFaces")
-    triangles = by_ref(mesh, "triangle")
+    triangles = by_ref(mesh, ("triangle", "quad"))
     if triangles != patches:
-        problems.append(f"triangles per reference {triangles}, patches {patches}")
+        problems.append(f"boundary faces per reference {triangles}, patches {patches}")
     meshio.write(case / "meshio.meshb", mesh)
     return problems, len(mesh.points), sum(tets), sum(triangles)
 
@@ -87,7 +88,7 @@ def main():
             problems, points, tets, triangles = [f"{type(e).__name__}: {e}"], 0, 0, 0
         result = "FAILED" if problems else "ok"
         failed += bool(problems)
-        print(f"{result}\t{case.name}\tpoints {points}\ttetrahedra {tets}\ttriangles {triangles}\t{'; '.join(problems)}")
+        print(f"{result}\t{case.name}\tpoints {points}\tcells {tets}\tboundary faces {triangles}\t{'; '.join(problems)}")
     print(f"meshio: {len(cases) - failed} of {len(cases)} .meshb files read back")
     sys.exit(1 if failed or not cases else 0)
 

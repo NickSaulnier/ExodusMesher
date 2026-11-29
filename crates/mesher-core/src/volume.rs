@@ -1262,6 +1262,7 @@ fn volume_gate(
         blocks: vec![Block {
             name: name.to_owned(),
             tets: tets.clone(),
+            ..Block::default()
         }],
         side_sets: Vec::new(),
     };
@@ -1704,6 +1705,7 @@ pub fn assemble(parts: &[MeshedPart]) -> VolumeMesh {
         mesh.blocks.push(Block {
             name: p.name.clone(),
             tets: p.tets.iter().map(|t| t.map(|v| v + offset)).collect(),
+            ..Block::default()
         });
     }
     mesh.add_boundary_side_sets();

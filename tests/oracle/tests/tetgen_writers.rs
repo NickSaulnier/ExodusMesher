@@ -81,6 +81,7 @@ fn tetgen_l_prism(max_volume: f64) -> VolumeMesh {
         blocks: vec![Block {
             name: "l_prism".into(),
             tets,
+            ..Block::default()
         }],
         side_sets: Vec::new(),
     };

@@ -261,6 +261,7 @@ mod tests {
             blocks: vec![Block {
                 name: "b".into(),
                 tets: vec![[0, 1, 2, 3], [1, 4, 2, 3]],
+                ..Block::default()
             }],
             side_sets: Vec::new(),
         };

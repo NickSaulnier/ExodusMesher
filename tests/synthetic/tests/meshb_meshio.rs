@@ -2,7 +2,8 @@
 //! `MESHB_MESHIO_DIR=<root>`, every case directory there holding both our
 //! `mesh.meshb` and meshio's `meshio.meshb` (written by
 //! `tests/meshb/meshio_roundtrip.py` from what it read of ours) must read to
-//! the same vertices, triangles, tetrahedra and references. Without the
+//! the same vertices, triangles, quads, tetrahedra, prisms, pyramids and
+//! references. Without the
 //! variable the test does nothing (CI sets it after the script).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -40,7 +41,13 @@ fn meshio_files_read_as_ours() {
             "{name}: vertex references"
         );
         assert_eq!(theirs.triangles, ours.triangles, "{name}: triangles");
+        assert_eq!(
+            theirs.quadrilaterals, ours.quadrilaterals,
+            "{name}: quadrilaterals"
+        );
         assert_eq!(theirs.tetrahedra, ours.tetrahedra, "{name}: tetrahedra");
+        assert_eq!(theirs.prisms, ours.prisms, "{name}: prisms");
+        assert_eq!(theirs.pyramids, ours.pyramids, "{name}: pyramids");
     }
     eprintln!(
         "{} meshio files read as ours (meshio's versions {versions:?})",

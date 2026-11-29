@@ -55,13 +55,16 @@ jobs:
         run: SUITE_INPUT_DIR="$PWD/target/suite_inputs" cargo test --release -p mesher-synthetic -- --nocapture
       # OpenFOAM is GPL: it runs as a separate process, from OpenCFD's
       # runtime image (v2512, pinned by digest), and is never a dependency.
-      # Each synthetic mesh as an OpenFOAM case and a Fluent file; checkMesh
+      # Each synthetic mesh (and the hand-made mixed mesh of tets, prisms and
+      # pyramids) as an OpenFOAM case and a Fluent file; checkMesh
       # checks the case, and the Fluent file goes round through OpenFOAM's
       # fluent3DMeshToFoam to the same counts. Each case's polyhedral dual
       # too (`<case>__dual/`), which may fail skewness alone.
       - name: Synthetic meshes as OpenFOAM cases, Fluent and .meshb files
         if: runner.os == 'Linux'
-        run: SUITE_FOAM_DIR="$PWD/target/foam" cargo test --release -p mesher-synthetic --test suite --test side_sets --test polyhedra
+        run: |
+          SUITE_FOAM_DIR="$PWD/target/foam" cargo test --release -p mesher-synthetic --test suite --test side_sets --test polyhedra
+          SUITE_FOAM_DIR="$PWD/target/foam" cargo test --release -p mesher-io --test mixed
       - name: checkMesh
         if: runner.os == 'Linux'
         run: >

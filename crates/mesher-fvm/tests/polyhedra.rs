@@ -51,6 +51,7 @@ fn volume_mesh(points: Vec<Point3>, tets: Vec<[u32; 4]>) -> VolumeMesh {
         blocks: vec![Block {
             name: "cube".to_owned(),
             tets,
+            ..Block::default()
         }],
         side_sets: Vec::new(),
     }

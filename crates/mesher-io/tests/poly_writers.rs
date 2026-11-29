@@ -52,10 +52,12 @@ fn sample() -> (PolyMesh, VolumeMesh) {
             Block {
                 name: "left".into(),
                 tets: left,
+                ..Block::default()
             },
             Block {
                 name: "right".into(),
                 tets: right,
+                ..Block::default()
             },
         ],
         side_sets: Vec::new(),

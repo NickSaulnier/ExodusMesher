@@ -5,16 +5,19 @@
 //! Sections, in order: a comment (0), the dimensions (2: 3), the node, cell
 //! and face declarations (10, 12 and 13 with zone 0: the totals), then one
 //! node zone (type 1, every point a cell uses, in order), one cell zone
-//! (type 1: fluid) per element block, of tetrahedra (element type 2) or
-//! polyhedra (element type 7), one interior face zone (bc-type 2) with
-//! every internal face, a wall face zone (bc-type 3) per [`FaceMesh`] patch,
-//! and a zone section (45) naming each zone. Indices are 1-based. Counts,
-//! indices and the grid sections' zone ids are hexadecimal, the zone
-//! sections' ids decimal, coordinates decimal.
+//! (type 1: fluid) per element block, of tetrahedra (element type 2),
+//! polyhedra (element type 7), or with boundary layers mixed (element type
+//! 0, followed by each cell's type: tetrahedron 2, pyramid 5, wedge 6), one
+//! interior face zone (bc-type 2) with every internal face, a wall face
+//! zone (bc-type 3) per [`FaceMesh`] patch, and a zone section (45) naming
+//! each zone. Indices are 1-based. Counts, indices and the grid sections'
+//! zone ids are hexadecimal, the zone sections' ids decimal, coordinates
+//! decimal.
 //!
-//! A face zone of triangles (face type 3) has each face line as its three
-//! nodes and its cells `c0 c1`; any other (face type 5, polygonal) has each
-//! line as its node count, its nodes and its cells. The nodes are ordered so
+//! A face zone of triangles (face type 3) or of quads (4) has each face line
+//! as its nodes and its cells `c0 c1`; any other (mixed triangles and quads,
+//! face type 0, or polygons, 5) has each line as its node count, its nodes
+//! and its cells. The nodes are ordered so
 //! that the right-hand rule points to `c0`: `c0` is the face's owner in the
 //! [`FaceMesh`] (whose faces are listed out of the owner, so here
 //! reversed), `c1` the neighbour, or 0 on the boundary.
@@ -32,11 +35,16 @@ use mesher_geom::Point3;
 use crate::shared::{NameRule, names, used_points};
 
 /// Fluent's codes, from its file format description.
+const ELEMENT_MIXED: u32 = 0;
 const ELEMENT_TETRAHEDRON: u32 = 2;
+const ELEMENT_PYRAMID: u32 = 5;
+const ELEMENT_WEDGE: u32 = 6;
 const ELEMENT_POLYHEDRON: u32 = 7;
 const CELL_FLUID: u32 = 1;
 const NODE_ANY: u32 = 1;
+const FACE_MIXED: u32 = 0;
 const FACE_TRIANGLE: u32 = 3;
+const FACE_QUAD: u32 = 4;
 const FACE_POLYGON: u32 = 5;
 const BC_INTERIOR: u32 = 2;
 const BC_WALL: u32 = 3;
@@ -62,13 +70,44 @@ pub fn text(points: &[Point3], f: &FaceMesh, log: &mut RecordLog) -> Result<Stri
     Ok(render(points, f, log))
 }
 
-/// The face type of the faces in `range`: triangles, else polygons.
+/// The face type of the faces in `range`: triangles, quads, triangles and
+/// quads (mixed), else polygons.
 fn face_type(f: &FaceMesh, range: std::ops::Range<usize>) -> u32 {
-    if range.into_iter().all(|k| f.faces.get(k).len() == 3) {
-        FACE_TRIANGLE
-    } else {
-        FACE_POLYGON
+    let (mut tris, mut quads, mut others) = (false, false, false);
+    for k in range {
+        match f.faces.get(k).len() {
+            3 => tris = true,
+            4 => quads = true,
+            _ => others = true,
+        }
     }
+    match (tris, quads, others) {
+        (_, _, true) => FACE_POLYGON,
+        (true, true, false) => FACE_MIXED,
+        (false, true, false) => FACE_QUAD,
+        _ => FACE_TRIANGLE,
+    }
+}
+
+/// Each cell's element type, from its faces: four faces a tetrahedron; five
+/// a wedge (two triangles) or a pyramid (four); else a polyhedron.
+fn cell_types(f: &FaceMesh) -> Vec<u32> {
+    let cell_faces = f.cell_faces();
+    (0..f.cells)
+        .map(|c| {
+            let faces = cell_faces.get(c);
+            let tris = faces
+                .iter()
+                .filter(|&&k| f.faces.get(k as usize).len() == 3)
+                .count();
+            match (faces.len(), tris) {
+                (4, 4) => ELEMENT_TETRAHEDRON,
+                (5, 2) => ELEMENT_WEDGE,
+                (5, 4) => ELEMENT_PYRAMID,
+                _ => ELEMENT_POLYHEDRON,
+            }
+        })
+        .collect()
 }
 
 fn faces(s: &mut String, f: &FaceMesh, new: &[u32], range: std::ops::Range<usize>, kind: u32) {
@@ -77,7 +116,7 @@ fn faces(s: &mut String, f: &FaceMesh, new: &[u32], range: std::ops::Range<usize
         let face = f.faces.get(k);
         let c0 = f.owner[k] + 1;
         let c1 = f.neighbour.get(k).map_or(0, |n| n + 1);
-        if kind == FACE_POLYGON {
+        if kind == FACE_POLYGON || kind == FACE_MIXED {
             let _ = write!(s, "{:x} ", face.len());
         }
         // Reversed (the first node kept first), so the right-hand rule
@@ -92,9 +131,10 @@ fn faces(s: &mut String, f: &FaceMesh, new: &[u32], range: std::ops::Range<usize
 }
 
 fn render(points: &[Point3], f: &FaceMesh, log: &mut RecordLog) -> String {
-    let element = match f.shape {
-        CellShape::Tetrahedron => ELEMENT_TETRAHEDRON,
-        CellShape::Polyhedron => ELEMENT_POLYHEDRON,
+    let types = match f.shape {
+        CellShape::Tetrahedron => vec![ELEMENT_TETRAHEDRON; f.cells],
+        CellShape::Polyhedron => vec![ELEMENT_POLYHEDRON; f.cells],
+        CellShape::Mixed => cell_types(f),
     };
     let (new, kept) = used_points(points.len(), f);
     let mut s = String::new();
@@ -124,12 +164,29 @@ fn render(points: &[Point3], f: &FaceMesh, log: &mut RecordLog) -> String {
             continue;
         }
         let zid = id();
-        let _ = writeln!(
-            s,
-            "(12 ({zid:x} {:x} {:x} {CELL_FLUID} {element}))",
-            z.start + 1,
-            z.start + z.count
-        );
+        let range = z.start..z.start + z.count;
+        let zone_types = types.get(range.clone()).unwrap_or(&[]);
+        let first = zone_types.first().copied().unwrap_or(ELEMENT_TETRAHEDRON);
+        if zone_types.iter().all(|&t| t == first) {
+            let _ = writeln!(
+                s,
+                "(12 ({zid:x} {:x} {:x} {CELL_FLUID} {first}))",
+                range.start + 1,
+                range.end
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "(12 ({zid:x} {:x} {:x} {CELL_FLUID} {ELEMENT_MIXED})(",
+                range.start + 1,
+                range.end
+            );
+            for line in zone_types.chunks(32) {
+                let line: Vec<String> = line.iter().map(u32::to_string).collect();
+                let _ = writeln!(s, "{}", line.join(" "));
+            }
+            let _ = writeln!(s, "))");
+        }
         zones.push((zid, "fluid", "cell_zone", &z.name));
     }
     if f.internal() > 0 {
@@ -195,6 +252,7 @@ mod tests {
             blocks: vec![Block {
                 name: "b".into(),
                 tets: vec![[0, 1, 2, 3], [1, 4, 2, 3]],
+                ..Block::default()
             }],
             side_sets: Vec::new(),
         };
@@ -252,7 +310,7 @@ mod tests {
     fn each_face_points_to_its_c0() {
         let mesh = two_tets();
         let text = fluent_text(&mesh, &mut RecordLog::new()).unwrap();
-        let tets: Vec<[u32; 4]> = mesh.elements().collect();
+        let tets: Vec<[u32; 4]> = mesh.tets().collect();
         let centroid = |c: usize| {
             let p = tets[c].map(|v| mesh.points[v as usize]);
             [0, 1, 2].map(|m| (p[0][m] + p[1][m] + p[2][m] + p[3][m]) / 4.0)
@@ -307,6 +365,7 @@ mod tests {
         mesh.blocks.push(Block {
             name: "c".into(),
             tets: vec![[base, base + 1, base + 2, base + 3]],
+            ..Block::default()
         });
         let c = mesh.boundary_sides(1);
         mesh.side_sets.push(SideSet {

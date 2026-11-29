@@ -1,11 +1,21 @@
-//! The volume mesh handed to the writers: points, tetrahedra grouped into
-//! element blocks (one per part), and side sets.
+//! The volume mesh handed to the writers: points, cells grouped into
+//! element blocks (one per part: its tetrahedra, and with boundary layers
+//! its prisms and pyramids), and side sets.
 //!
 //! Conventions (shared by every writer):
-//! - Tetrahedra are positively oriented: `orient3d(n0, n1, n2, n3)` is positive.
-//! - Elements are numbered globally block by block, in block order: the
-//!   first tet of block 2 follows the last tet of block 1.
-//! - Sides use Exodus II TETRA4 side ordinals 1–4 ([`TET_SIDES`]).
+//! - Cells are positively oriented, in Exodus II node order: a tetrahedron's
+//!   `orient3d(n0, n1, n2, n3)` is positive; a wedge's bottom `n0 n1 n2`
+//!   faces its top `n3 n4 n5` (by the right-hand rule), `n3` over `n0` and
+//!   so on; a pyramid's base `n0 n1 n2 n3` faces its apex `n4`. Each is
+//!   valid when every corner is (see [`Cell::is_valid`]).
+//! - Elements are numbered globally block by block, in block order, and in
+//!   a block its tetrahedra, then its wedges, then its pyramids: the first
+//!   cell of block 2 follows the last of block 1.
+//! - Sides use Exodus II side ordinals ([`TET_SIDES`], [`WEDGE_SIDES`],
+//!   [`PYRAMID_SIDES`]), each listed so its normal points out of the cell.
+//!   Writers that hold one element type per block (Exodus) write a block's
+//!   tetrahedra as `<block>`, its wedges as `<block>_layers` and its
+//!   pyramids as `<block>_pyramids` ([`Block::type_names`]).
 
 use mesher_geom::Point3;
 use mesher_geom::predicates::orient3d;
@@ -29,11 +39,294 @@ pub fn tet_side_nodes(tet: [u32; 4], side: u8) -> Option<[u32; 3]> {
     Some(local.map(|i| tet[i]))
 }
 
-/// An element block: one part's tetrahedra.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Exodus II WEDGE6 sides, 0-based local nodes, outward (as SEACAS's
+/// `Ioss_Wedge6` lists them): the three quads 1 to 3, then the bottom 4 and
+/// the top 5. In the 1-based numbering of the Exodus II manual: side 1 =
+/// (1, 2, 5, 4), 2 = (2, 3, 6, 5), 3 = (1, 4, 6, 3), 4 = (1, 3, 2), 5 =
+/// (4, 5, 6).
+pub const WEDGE_SIDES: [&[usize]; 5] = [
+    &[0, 1, 4, 3],
+    &[1, 2, 5, 4],
+    &[0, 3, 5, 2],
+    &[0, 2, 1],
+    &[3, 4, 5],
+];
+
+/// Exodus II PYRAMID5 sides, 0-based local nodes, outward (as SEACAS's
+/// `Ioss_Pyramid5`): the four triangles 1 to 4, then the base 5. In the
+/// 1-based numbering: side 1 = (1, 2, 5), 2 = (2, 3, 5), 3 = (3, 4, 5),
+/// 4 = (4, 1, 5), 5 = (1, 4, 3, 2).
+pub const PYRAMID_SIDES: [&[usize]; 5] = [
+    &[0, 1, 4],
+    &[1, 2, 4],
+    &[2, 3, 4],
+    &[3, 0, 4],
+    &[0, 3, 2, 1],
+];
+
+const TET_SIDE_LISTS: [&[usize]; 4] = [&[0, 1, 3], &[1, 2, 3], &[0, 3, 2], &[0, 2, 1]];
+
+/// The cell types of a [`VolumeMesh`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CellType {
+    Tetrahedron,
+    Wedge,
+    Pyramid,
+}
+
+impl CellType {
+    /// In the order a block holds them.
+    pub const ALL: [CellType; 3] = [CellType::Tetrahedron, CellType::Wedge, CellType::Pyramid];
+
+    /// The number of nodes.
+    #[must_use]
+    pub fn nodes(self) -> usize {
+        match self {
+            CellType::Tetrahedron => 4,
+            CellType::Wedge => 6,
+            CellType::Pyramid => 5,
+        }
+    }
+
+    /// Each side's local nodes, outward, by Exodus ordinal (side `s` is
+    /// `sides()[s - 1]`).
+    #[must_use]
+    pub fn sides(self) -> &'static [&'static [usize]] {
+        match self {
+            CellType::Tetrahedron => &TET_SIDE_LISTS,
+            CellType::Wedge => &WEDGE_SIDES,
+            CellType::Pyramid => &PYRAMID_SIDES,
+        }
+    }
+
+    /// The Exodus II element type.
+    #[must_use]
+    pub fn exodus_name(self) -> &'static str {
+        match self {
+            CellType::Tetrahedron => "TETRA4",
+            CellType::Wedge => "WEDGE6",
+            CellType::Pyramid => "PYRAMID5",
+        }
+    }
+}
+
+/// A face of a cell: three or four nodes, outward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Face {
+    nodes: [u32; 4],
+    len: u8,
+}
+
+impl Face {
+    fn of(cell: &[u32], local: &[usize]) -> Face {
+        let mut nodes = [0u32; 4];
+        for (slot, &i) in nodes.iter_mut().zip(local) {
+            *slot = cell.get(i).copied().unwrap_or(u32::MAX);
+        }
+        Face {
+            nodes,
+            len: local.len().min(4) as u8,
+        }
+    }
+
+    /// Its nodes, outward.
+    #[must_use]
+    pub fn nodes(&self) -> &[u32] {
+        &self.nodes[..usize::from(self.len)]
+    }
+
+    /// Its nodes sorted (and a triangle padded with `u32::MAX`): the same
+    /// for the face seen from either cell.
+    #[must_use]
+    pub fn key(&self) -> [u32; 4] {
+        let mut k = [u32::MAX; 4];
+        let n = usize::from(self.len);
+        k[..n].copy_from_slice(&self.nodes[..n]);
+        k[..n].sort_unstable();
+        k
+    }
+}
+
+/// A cell of a [`VolumeMesh`], its nodes in Exodus order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cell {
+    Tet([u32; 4]),
+    Wedge([u32; 6]),
+    Pyramid([u32; 5]),
+}
+
+impl Cell {
+    #[must_use]
+    pub fn kind(&self) -> CellType {
+        match self {
+            Cell::Tet(_) => CellType::Tetrahedron,
+            Cell::Wedge(_) => CellType::Wedge,
+            Cell::Pyramid(_) => CellType::Pyramid,
+        }
+    }
+
+    #[must_use]
+    pub fn nodes(&self) -> &[u32] {
+        match self {
+            Cell::Tet(n) => n,
+            Cell::Wedge(n) => n,
+            Cell::Pyramid(n) => n,
+        }
+    }
+
+    /// The number of sides.
+    #[must_use]
+    pub fn side_count(&self) -> u8 {
+        self.kind().sides().len() as u8
+    }
+
+    /// Side `side` (1-based Exodus ordinal), outward, or `None` out of range.
+    #[must_use]
+    pub fn side(&self, side: u8) -> Option<Face> {
+        let local = self.kind().sides().get(usize::from(side).checked_sub(1)?)?;
+        Some(Face::of(self.nodes(), local))
+    }
+
+    /// Every side with its ordinal.
+    pub fn sides(&self) -> impl Iterator<Item = (u8, Face)> + '_ {
+        (1..=self.side_count()).filter_map(move |s| self.side(s).map(|f| (s, f)))
+    }
+
+    /// Whether every corner is positive by exact orientation: a
+    /// tetrahedron's one; a wedge's six (each bottom corner with its two
+    /// neighbours and the node above it, each top corner likewise with the
+    /// node below); a pyramid's four base corners with the apex (so both
+    /// ways of cutting it into two tetrahedra are positive). `None` when a
+    /// node is out of range.
+    #[must_use]
+    pub fn is_valid(&self, points: &[Point3]) -> Option<bool> {
+        let at = |v: u32| points.get(v as usize).copied();
+        let p: Vec<Point3> = self.nodes().iter().map(|&v| at(v)).collect::<Option<_>>()?;
+        let positive = |a: usize, b: usize, c: usize, d: usize| {
+            orient3d(p[a], p[b], p[c], p[d]) == Sign::Positive
+        };
+        Some(match self {
+            Cell::Tet(_) => positive(0, 1, 2, 3),
+            Cell::Wedge(_) => (0..3).all(|i| {
+                let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                positive(i, j, k, i + 3) && positive(i + 3, k + 3, j + 3, i)
+            }),
+            Cell::Pyramid(_) => (0..4).all(|i| positive(i, (i + 1) % 4, (i + 3) % 4, 4)),
+        })
+    }
+}
+
+/// The volume of `cell` as a solver computes it: each face (a quad cut into
+/// four triangles about its nodes' average) coned to the average of the
+/// cell's nodes; a tetrahedron's exactly. `None` when a node is out of range.
+#[must_use]
+pub fn cell_volume(points: &[Point3], cell: &Cell) -> Option<f64> {
+    let at = |v: u32| points.get(v as usize).copied();
+    let nodes: Vec<Point3> = cell.nodes().iter().map(|&v| at(v)).collect::<Option<_>>()?;
+    let n = nodes.len() as f64;
+    let centre = [0, 1, 2].map(|k| nodes.iter().map(|p| p[k]).sum::<f64>() / n);
+    let tet = |a: Point3, b: Point3, c: Point3, d: Point3| {
+        let (u, v, w) = (vec3::sub(b, a), vec3::sub(c, a), vec3::sub(d, a));
+        vec3::dot(u, vec3::cross(v, w)) / 6.0
+    };
+    if let Cell::Tet(_) = cell {
+        return Some(tet(nodes[0], nodes[1], nodes[2], nodes[3]));
+    }
+    let mut volume = 0.0;
+    for (_, face) in cell.sides() {
+        let f: Vec<Point3> = face.nodes().iter().map(|&v| at(v)).collect::<Option<_>>()?;
+        // Outward faces: the centre is behind each, so each cone is
+        // positive as (centre, a, b, c).
+        if f.len() == 3 {
+            volume += tet(centre, f[0], f[1], f[2]);
+        } else {
+            let m = [0, 1, 2].map(|k| f.iter().map(|p| p[k]).sum::<f64>() / f.len() as f64);
+            for i in 0..f.len() {
+                volume += tet(centre, f[i], f[(i + 1) % f.len()], m);
+            }
+        }
+    }
+    Some(volume)
+}
+
+/// An element block: one part's cells, its tetrahedra and, with boundary
+/// layers, its wedges (prisms) and pyramids.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Block {
     pub name: String,
     pub tets: Vec<[u32; 4]>,
+    pub wedges: Vec<[u32; 6]>,
+    pub pyramids: Vec<[u32; 5]>,
+}
+
+impl Block {
+    /// A block of tetrahedra alone.
+    #[must_use]
+    pub fn of_tets(name: impl Into<String>, tets: Vec<[u32; 4]>) -> Block {
+        Block {
+            name: name.into(),
+            tets,
+            ..Block::default()
+        }
+    }
+
+    /// The number of cells.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.tets.len() + self.wedges.len() + self.pyramids.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Every cell, in order: the tetrahedra, the wedges, the pyramids.
+    pub fn cells(&self) -> impl Iterator<Item = Cell> + '_ {
+        let tets = self.tets.iter().map(|&t| Cell::Tet(t));
+        let wedges = self.wedges.iter().map(|&w| Cell::Wedge(w));
+        let pyramids = self.pyramids.iter().map(|&p| Cell::Pyramid(p));
+        tets.chain(wedges).chain(pyramids)
+    }
+
+    /// The number of cells of type `kind`.
+    #[must_use]
+    pub fn count(&self, kind: CellType) -> usize {
+        match kind {
+            CellType::Tetrahedron => self.tets.len(),
+            CellType::Wedge => self.wedges.len(),
+            CellType::Pyramid => self.pyramids.len(),
+        }
+    }
+
+    /// Whether every cell is a tetrahedron.
+    #[must_use]
+    pub fn tets_only(&self) -> bool {
+        self.wedges.is_empty() && self.pyramids.is_empty()
+    }
+
+    /// The name of the sub-block of type `kind`, for writers that hold one
+    /// element type per block: `<block>` for its tetrahedra, `<block>_layers`
+    /// for its wedges, `<block>_pyramids` for its pyramids.
+    #[must_use]
+    pub fn type_name(&self, kind: CellType) -> String {
+        match kind {
+            CellType::Tetrahedron => self.name.clone(),
+            CellType::Wedge => format!("{}_layers", self.name),
+            CellType::Pyramid => format!("{}_pyramids", self.name),
+        }
+    }
+
+    /// The types it has cells of, with their sub-block names, in order (its
+    /// tetrahedra always, so that an empty block is still one).
+    #[must_use]
+    pub fn type_names(&self) -> Vec<(CellType, String)> {
+        CellType::ALL
+            .into_iter()
+            .filter(|&k| k == CellType::Tetrahedron || self.count(k) > 0)
+            .map(|k| (k, self.type_name(k)))
+            .collect()
+    }
 }
 
 /// A side set: element sides, as `(global element, side)` with the element
@@ -173,6 +466,8 @@ pub enum CellShape {
     /// Every cell a tetrahedron (four triangles).
     #[default]
     Tetrahedron,
+    /// Tetrahedra, wedges and pyramids: triangles and quads.
+    Mixed,
     /// General polyhedra.
     Polyhedron,
 }
@@ -208,8 +503,10 @@ pub struct Zone {
 /// omitted. Zones are the blocks.
 ///
 /// Faces are polygons of three or more nodes; [`VolumeMesh::faces`] gives
-/// triangles and [`CellShape::Tetrahedron`], other face views (the
-/// polyhedral dual) any polygons and [`CellShape::Polyhedron`].
+/// triangles and [`CellShape::Tetrahedron`] for a mesh of tets, triangles
+/// and quads and [`CellShape::Mixed`] for one with wedges or pyramids, other
+/// face views (the polyhedral dual) any polygons and
+/// [`CellShape::Polyhedron`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FaceMesh {
     pub faces: Polygons,
@@ -262,6 +559,12 @@ impl FaceMesh {
             }
             if self.shape == CellShape::Tetrahedron && face.len() != 3 {
                 return bad(k, "not a triangle in a tetrahedral mesh");
+            }
+            if self.shape == CellShape::Mixed && face.len() > 4 {
+                return bad(
+                    k,
+                    "more than four nodes in a mesh of tets, wedges and pyramids",
+                );
             }
             if face.iter().any(|&v| v as usize >= points) {
                 return bad(k, "node out of range");
@@ -479,14 +782,41 @@ impl PolyMesh {
 }
 
 impl VolumeMesh {
+    /// The number of cells.
     #[must_use]
     pub fn element_count(&self) -> usize {
-        self.blocks.iter().map(|b| b.tets.len()).sum()
+        self.blocks.iter().map(Block::len).sum()
     }
 
-    /// Every tet in global element order.
-    pub fn elements(&self) -> impl Iterator<Item = [u32; 4]> + '_ {
+    /// Every cell in global element order.
+    pub fn elements(&self) -> impl Iterator<Item = Cell> + '_ {
+        self.blocks.iter().flat_map(Block::cells)
+    }
+
+    /// Every tetrahedron, in block order. Their places are the global
+    /// element numbers only when every cell is a tetrahedron
+    /// ([`VolumeMesh::tets_only`]).
+    pub fn tets(&self) -> impl Iterator<Item = [u32; 4]> + '_ {
         self.blocks.iter().flat_map(|b| b.tets.iter().copied())
+    }
+
+    /// Whether every cell is a tetrahedron.
+    #[must_use]
+    pub fn tets_only(&self) -> bool {
+        self.blocks.iter().all(Block::tets_only)
+    }
+
+    /// Global element `element`, or `None` out of range.
+    #[must_use]
+    pub fn element(&self, element: u32) -> Option<Cell> {
+        let mut e = element as usize;
+        for b in &self.blocks {
+            if e < b.len() {
+                return b.cells().nth(e);
+            }
+            e -= b.len();
+        }
+        None
     }
 
     /// Global number of the first element of each block.
@@ -496,12 +826,12 @@ impl VolumeMesh {
         let mut next = 0u32;
         for b in &self.blocks {
             offsets.push(next);
-            next = next.saturating_add(b.tets.len() as u32);
+            next = next.saturating_add(b.len() as u32);
         }
         offsets
     }
 
-    /// The faces of block `b` that no other tet of the block shares, as
+    /// The faces of block `b` that no other cell of the block shares, as
     /// `(global element, side)`, in element order.
     #[must_use]
     pub fn boundary_sides(&self, b: usize) -> Vec<(u32, u8)> {
@@ -509,13 +839,10 @@ impl VolumeMesh {
             return Vec::new();
         };
         let offset = self.block_offsets().get(b).copied().unwrap_or(0);
-        let mut faces: Vec<([u32; 3], u32, u8)> = Vec::with_capacity(block.tets.len() * 4);
-        for (e, &tet) in block.tets.iter().enumerate() {
-            for side in 1..=4u8 {
-                if let Some(mut key) = tet_side_nodes(tet, side) {
-                    key.sort_unstable();
-                    faces.push((key, offset + e as u32, side));
-                }
+        let mut faces: Vec<([u32; 4], u32, u8)> = Vec::with_capacity(block.len() * 5);
+        for (e, cell) in block.cells().enumerate() {
+            for (side, face) in cell.sides() {
+                faces.push((face.key(), offset + e as u32, side));
             }
         }
         faces.sort_unstable();
@@ -545,18 +872,12 @@ impl VolumeMesh {
         }
     }
 
-    /// Total tetrahedron volume.
+    /// Total cell volume ([`cell_volume`]: a tetrahedron's exactly, others'
+    /// as a solver computes it).
     #[must_use]
     pub fn volume(&self) -> f64 {
         self.elements()
-            .filter_map(|t| {
-                let p = t.map(|v| self.points.get(v as usize).copied());
-                let [Some(a), Some(b), Some(c), Some(d)] = p else {
-                    return None;
-                };
-                let (u, v, w) = (vec3::sub(b, a), vec3::sub(c, a), vec3::sub(d, a));
-                Some(vec3::dot(u, vec3::cross(v, w)) / 6.0)
-            })
+            .filter_map(|cell| cell_volume(&self.points, &cell))
             .sum()
     }
 
@@ -565,20 +886,17 @@ impl VolumeMesh {
     /// two cells, a node or side out of range).
     pub fn faces(&self) -> Result<FaceMesh, MeshProblem> {
         let n = self.points.len() as u32;
-        let elements: Vec<[u32; 4]> = self.elements().collect();
-        let mut keys: Vec<([u32; 3], u32, u8)> = Vec::with_capacity(4 * elements.len());
-        for (e, &tet) in elements.iter().enumerate() {
-            if let Some(&node) = tet.iter().find(|&&v| v >= n) {
+        let elements: Vec<Cell> = self.elements().collect();
+        let mut keys: Vec<([u32; 4], u32, u8)> = Vec::with_capacity(5 * elements.len());
+        for (e, cell) in elements.iter().enumerate() {
+            if let Some(&node) = cell.nodes().iter().find(|&&v| v >= n) {
                 return Err(MeshProblem::NodeOutOfRange {
                     element: e as u32,
                     node,
                 });
             }
-            for side in 1..=4u8 {
-                if let Some(mut key) = tet_side_nodes(tet, side) {
-                    key.sort_unstable();
-                    keys.push((key, e as u32, side));
-                }
+            for (side, face) in cell.sides() {
+                keys.push((face.key(), e as u32, side));
             }
         }
         keys.sort_unstable();
@@ -601,7 +919,10 @@ impl VolumeMesh {
                     continue;
                 }
                 for &(element, side) in &set.sides {
-                    if element as usize >= elements.len() || !(1..=4).contains(&side) {
+                    let ok = elements
+                        .get(element as usize)
+                        .is_some_and(|c| (1..=c.side_count()).contains(&side));
+                    if !ok {
                         return Err(MeshProblem::BadSide {
                             set: set.name.clone(),
                             element,
@@ -616,39 +937,33 @@ impl VolumeMesh {
         listed.sort_by_key(|(k, _)| *k);
         listed.dedup_by_key(|(k, _)| *k);
 
-        let mut internal: Vec<(u32, u32, [u32; 3])> = Vec::new();
+        let mut internal: Vec<(u32, u32, Face)> = Vec::new();
         // Per side set, then for faces in none: the patch's faces.
-        let mut by_set: Vec<Vec<(u32, [u32; 3])>> = vec![Vec::new(); self.side_sets.len() + 1];
+        let mut by_set: Vec<Vec<(u32, Face)>> = vec![Vec::new(); self.side_sets.len() + 1];
+        let side_nodes = |e: u32, s: u8| elements[e as usize].side(s);
         let mut i = 0;
         while i < keys.len() {
             let j = (i..keys.len())
                 .find(|&j| keys[j].0 != keys[i].0)
                 .unwrap_or(keys.len());
-            let side_nodes = |k: usize| {
-                let (_, e, s) = keys[k];
-                (
-                    e,
-                    tet_side_nodes(elements[e as usize], s).unwrap_or(keys[k].0),
-                )
+            let (_, e, side) = keys[i];
+            let Some(nodes) = side_nodes(e, side) else {
+                i = j;
+                continue;
             };
             match j - i {
                 1 => {
-                    let (e, nodes) = side_nodes(i);
                     let set = listed
-                        .binary_search_by_key(&(e, keys[i].2), |(k, _)| *k)
+                        .binary_search_by_key(&(e, side), |(k, _)| *k)
                         .map_or(self.side_sets.len(), |at| listed[at].1);
                     by_set[set].push((e, nodes));
                 }
                 2 => {
                     // Owned by the lower cell, oriented out of it.
-                    let (owner, nodes) = side_nodes(i);
-                    internal.push((owner, keys[i + 1].1, nodes));
+                    internal.push((e, keys[i + 1].1, nodes));
                 }
                 _ => {
-                    return Err(MeshProblem::FaceOnManyCells {
-                        element: keys[i].1,
-                        side: keys[i].2,
-                    });
+                    return Err(MeshProblem::FaceOnManyCells { element: e, side });
                 }
             }
             i = j;
@@ -656,17 +971,22 @@ impl VolumeMesh {
         internal.sort_unstable_by_key(|&(o, nb, _)| (o, nb));
 
         let faces = internal.len() + by_set.iter().map(Vec::len).sum::<usize>();
+        let shape = if self.tets_only() {
+            CellShape::Tetrahedron
+        } else {
+            CellShape::Mixed
+        };
         let mut fm = FaceMesh {
-            faces: Polygons::with_capacity(faces, 3 * faces),
+            faces: Polygons::with_capacity(faces, 4 * faces),
             owner: Vec::with_capacity(faces),
             neighbour: Vec::with_capacity(internal.len()),
             patches: Vec::new(),
             zones: Vec::new(),
             cells: elements.len(),
-            shape: CellShape::Tetrahedron,
+            shape,
         };
         for (o, nb, nodes) in internal {
-            fm.faces.push(&nodes);
+            fm.faces.push(nodes.nodes());
             fm.owner.push(o);
             fm.neighbour.push(nb);
         }
@@ -674,7 +994,7 @@ impl VolumeMesh {
             if faces.is_empty() {
                 continue;
             }
-            faces.sort_unstable_by_key(|&(e, nodes)| (e, nodes));
+            faces.sort_unstable_by_key(|&(e, nodes)| (e, nodes.nodes));
             let name = self
                 .side_sets
                 .get(set)
@@ -685,7 +1005,7 @@ impl VolumeMesh {
                 count: faces.len(),
             });
             for (e, nodes) in faces {
-                fm.faces.push(&nodes);
+                fm.faces.push(nodes.nodes());
                 fm.owner.push(e);
             }
         }
@@ -695,7 +1015,7 @@ impl VolumeMesh {
             fm.zones.push(Zone {
                 name: block.name.clone(),
                 start,
-                count: block.tets.len(),
+                count: block.len(),
             });
         }
         Ok(fm)
@@ -712,23 +1032,25 @@ impl VolumeMesh {
                 problems.push(MeshProblem::NonFinitePoint { node: i as u32 });
             }
         }
-        for (e, tet) in self.elements().enumerate() {
-            if let Some(&node) = tet.iter().find(|&&v| v >= n) {
+        let elements: Vec<Cell> = self.elements().collect();
+        for (e, cell) in elements.iter().enumerate() {
+            if let Some(&node) = cell.nodes().iter().find(|&&v| v >= n) {
                 problems.push(MeshProblem::NodeOutOfRange {
                     element: e as u32,
                     node,
                 });
                 continue;
             }
-            let [a, b, c, d] = tet.map(|v| self.points[v as usize]);
-            if orient3d(a, b, c, d) != Sign::Positive {
+            if cell.is_valid(&self.points) != Some(true) {
                 problems.push(MeshProblem::NotPositive { element: e as u32 });
             }
         }
-        let count = self.element_count() as u32;
         for set in &self.side_sets {
             for &(element, side) in &set.sides {
-                if element >= count || !(1..=4).contains(&side) {
+                let ok = elements
+                    .get(element as usize)
+                    .is_some_and(|c| (1..=c.side_count()).contains(&side));
+                if !ok {
                     problems.push(MeshProblem::BadSide {
                         set: set.name.clone(),
                         element,
@@ -800,6 +1122,7 @@ mod tests {
             blocks: vec![Block {
                 name: "b".into(),
                 tets: vec![[0, 1, 2, 3], [1, 4, 2, 3]],
+                ..Block::default()
             }],
             side_sets: Vec::new(),
         };
@@ -829,6 +1152,7 @@ mod tests {
             blocks: vec![Block {
                 name: "b".into(),
                 tets: vec![[0, 1, 2, 3]],
+                ..Block::default()
             }],
             side_sets: Vec::new(),
         };
@@ -864,6 +1188,7 @@ mod tests {
             blocks: vec![Block {
                 name: "b".into(),
                 tets: tets.clone(),
+                ..Block::default()
             }],
             side_sets: Vec::new(),
         };
@@ -1025,6 +1350,7 @@ mod tests {
             blocks: vec![Block {
                 name: "b".into(),
                 tets: vec![[0, 1, 2, 3], [1, 4, 2, 3], [1, 5, 2, 3]],
+                ..Block::default()
             }],
             side_sets: Vec::new(),
         };
@@ -1041,6 +1367,7 @@ mod tests {
             blocks: vec![Block {
                 name: "b".into(),
                 tets: vec![[0, 2, 1, 3], [0, 1, 2, 9]],
+                ..Block::default()
             }],
             side_sets: vec![SideSet {
                 name: "s".into(),
@@ -1054,5 +1381,236 @@ mod tests {
             node: 9
         }));
         assert_eq!(problems.len(), 3);
+    }
+
+    /// A unit right wedge: the triangle (0,0), (1,0), (0,1) at z = 0, its
+    /// top at z = 1.
+    const WEDGE: [Point3; 6] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ];
+
+    /// A unit pyramid: the square [0, 1]^2 at z = 0, its apex above its
+    /// centre at z = 1.
+    const PYRAMID: [Point3; 5] = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.5, 0.5, 1.0],
+    ];
+
+    /// The ordinals match the Exodus II manual's 1-based tables exactly.
+    #[test]
+    fn wedge_and_pyramid_ordinals_match_the_exodus_tables() {
+        let one_based = |sides: &[&[usize]]| -> Vec<Vec<usize>> {
+            sides
+                .iter()
+                .map(|s| s.iter().map(|i| i + 1).collect())
+                .collect()
+        };
+        assert_eq!(
+            one_based(&WEDGE_SIDES),
+            vec![
+                vec![1, 2, 5, 4],
+                vec![2, 3, 6, 5],
+                vec![1, 4, 6, 3],
+                vec![1, 3, 2],
+                vec![4, 5, 6]
+            ]
+        );
+        assert_eq!(
+            one_based(&PYRAMID_SIDES),
+            vec![
+                vec![1, 2, 5],
+                vec![2, 3, 5],
+                vec![3, 4, 5],
+                vec![4, 1, 5],
+                vec![1, 4, 3, 2]
+            ]
+        );
+        let tets: Vec<Vec<usize>> = TET_SIDES.iter().map(|s| s.to_vec()).collect();
+        let lists: Vec<Vec<usize>> = TET_SIDE_LISTS.iter().map(|s| s.to_vec()).collect();
+        assert_eq!(tets, lists);
+    }
+
+    /// On a single cell of each type: every side points away from the nodes
+    /// off it, the sides close the cell (each edge in two, opposite ways),
+    /// and the cell is valid.
+    #[test]
+    fn every_side_is_outward_on_a_single_cell_of_each_type() {
+        let cells = [
+            (Cell::Tet([0, 1, 2, 3]), UNIT.to_vec()),
+            (Cell::Wedge([0, 1, 2, 3, 4, 5]), WEDGE.to_vec()),
+            (Cell::Pyramid([0, 1, 2, 3, 4]), PYRAMID.to_vec()),
+        ];
+        for (cell, p) in &cells {
+            assert_eq!(cell.is_valid(p), Some(true), "{cell:?}");
+            assert_eq!(cell.nodes().len(), cell.kind().nodes());
+            let mut edges: Vec<(u32, u32)> = Vec::new();
+            for (s, face) in cell.sides() {
+                let f = face.nodes();
+                // Every way of taking three of its nodes in order (a quad's
+                // four corners) has the nodes off the face behind it.
+                for i in 0..f.len() {
+                    let [a, b, c] =
+                        [f[i], f[(i + 1) % f.len()], f[(i + 2) % f.len()]].map(|v| p[v as usize]);
+                    for &v in cell.nodes().iter().filter(|v| !f.contains(v)) {
+                        assert_eq!(
+                            orient3d(a, b, c, p[v as usize]),
+                            Sign::Negative,
+                            "{cell:?} side {s}, corner {i}, node {v}"
+                        );
+                    }
+                }
+                for i in 0..f.len() {
+                    edges.push((f[i], f[(i + 1) % f.len()]));
+                }
+            }
+            for &(a, b) in &edges {
+                assert!(edges.contains(&(b, a)), "{cell:?}: edge {a}-{b} once");
+            }
+            assert_eq!(cell.side(0), None);
+            assert_eq!(cell.side(cell.side_count() + 1), None);
+        }
+        // Known planes.
+        let w = Cell::Wedge([0, 1, 2, 3, 4, 5]);
+        assert_eq!(w.side(4).unwrap().nodes(), &[0, 2, 1]); // z = 0
+        assert_eq!(w.side(5).unwrap().nodes(), &[3, 4, 5]); // z = 1
+        assert_eq!(w.side(1).unwrap().nodes(), &[0, 1, 4, 3]); // y = 0
+        assert_eq!(w.side(3).unwrap().nodes(), &[0, 3, 5, 2]); // x = 0
+        let q = Cell::Pyramid([0, 1, 2, 3, 4]);
+        assert_eq!(q.side(5).unwrap().nodes(), &[0, 3, 2, 1]); // z = 0
+        assert_eq!(q.side(1).unwrap().nodes(), &[0, 1, 4]);
+    }
+
+    #[test]
+    fn inverted_and_twisted_cells_are_not_valid() {
+        // Upside down: the top below the bottom.
+        assert_eq!(
+            Cell::Wedge([3, 4, 5, 0, 1, 2]).is_valid(&WEDGE),
+            Some(false)
+        );
+        // The bottom reversed.
+        assert_eq!(
+            Cell::Wedge([0, 2, 1, 3, 5, 4]).is_valid(&WEDGE),
+            Some(false)
+        );
+        // One top corner pushed past its neighbours' column: a corner flips.
+        let mut p = WEDGE.to_vec();
+        p[3] = [1.5, 1.5, 1.0];
+        assert_eq!(Cell::Wedge([0, 1, 2, 3, 4, 5]).is_valid(&p), Some(false));
+        // The apex below the base.
+        let mut p = PYRAMID.to_vec();
+        p[4][2] = -1.0;
+        assert_eq!(Cell::Pyramid([0, 1, 2, 3, 4]).is_valid(&p), Some(false));
+        // A bow-tie base.
+        assert_eq!(
+            Cell::Pyramid([0, 2, 1, 3, 4]).is_valid(&PYRAMID),
+            Some(false)
+        );
+        assert_eq!(Cell::Pyramid([0, 1, 2, 3, 9]).is_valid(&PYRAMID), None);
+    }
+
+    #[test]
+    fn cell_volumes() {
+        let v = |cell: Cell, p: &[Point3]| cell_volume(p, &cell).unwrap();
+        assert!((v(Cell::Tet([0, 1, 2, 3]), &UNIT) - 1.0 / 6.0).abs() < 1e-15);
+        assert!((v(Cell::Wedge([0, 1, 2, 3, 4, 5]), &WEDGE) - 0.5).abs() < 1e-15);
+        assert!((v(Cell::Pyramid([0, 1, 2, 3, 4]), &PYRAMID) - 1.0 / 3.0).abs() < 1e-15);
+        // A sheared wedge keeps its volume.
+        let p: Vec<Point3> = WEDGE
+            .iter()
+            .map(|q| [q[0] + 0.3 * q[2], q[1] - 0.2 * q[2], q[2]])
+            .collect();
+        assert!((v(Cell::Wedge([0, 1, 2, 3, 4, 5]), &p) - 0.5).abs() < 1e-15);
+    }
+
+    /// A wedge, a tet on its top and a pyramid on its first quad: one block,
+    /// numbered tet, wedge, pyramid; two internal faces, a triangle and a
+    /// quad, out of the lower cell; every face once.
+    fn mixed() -> VolumeMesh {
+        let mut points = WEDGE.to_vec();
+        points.push([0.2, 0.2, 2.0]); // 6: the tet's apex over the top
+        points.push([0.5, -1.0, 0.5]); // 7: the pyramid's apex beyond y = 0
+        let mut mesh = VolumeMesh {
+            points,
+            blocks: vec![Block {
+                name: "b".into(),
+                tets: vec![[3, 4, 5, 6]],
+                wedges: vec![[0, 1, 2, 3, 4, 5]],
+                // Its base is the wedge's side 1 (0, 1, 4, 3), facing out of it.
+                pyramids: vec![[0, 1, 4, 3, 7]],
+            }],
+            side_sets: Vec::new(),
+        };
+        mesh.side_sets.push(SideSet {
+            name: "floor".into(),
+            sides: vec![(1, 4)],
+        });
+        mesh.add_boundary_side_sets();
+        mesh
+    }
+
+    #[test]
+    fn a_mixed_block_has_matched_triangles_and_quads() {
+        let mesh = mixed();
+        assert!(mesh.validate(10).is_empty(), "{:?}", mesh.validate(10));
+        assert_eq!(mesh.element_count(), 3);
+        assert!(!mesh.tets_only());
+        assert_eq!(mesh.element(1), Some(Cell::Wedge([0, 1, 2, 3, 4, 5])));
+        assert_eq!(mesh.element(3), None);
+        // 4 + 5 + 5 sides, two shared.
+        assert_eq!(mesh.boundary_sides(0).len(), 14 - 4);
+        let f = mesh.faces().unwrap();
+        f.check(mesh.points.len()).unwrap();
+        assert_eq!(f.shape, CellShape::Mixed);
+        assert_eq!(f.cells, 3);
+        assert_eq!(f.internal(), 2);
+        assert_eq!(f.faces.len(), 12);
+        // The tet (0) and the wedge (1) share the top; the wedge and the
+        // pyramid (2) its first quad, listed out of the wedge.
+        assert_eq!((f.owner[0], f.neighbour[0]), (0, 1));
+        assert_eq!(f.faces.get(0).len(), 3);
+        assert_eq!((f.owner[1], f.neighbour[1]), (1, 2));
+        assert_eq!(f.faces.get(1), &[0, 1, 4, 3]);
+        // The floor's own patch first, then the rest.
+        assert_eq!(f.patches[0].name, "floor");
+        assert_eq!(f.faces.get(f.patches[0].start), &[0, 2, 1]);
+        let quads = f.faces.iter().filter(|q| q.len() == 4).count();
+        assert_eq!(quads, 3 + 1 - 1);
+        assert_eq!(f.zones[0].count, 3);
+        let volume = 0.5
+            + cell_volume(&mesh.points, &Cell::Tet([3, 4, 5, 6])).unwrap()
+            + cell_volume(&mesh.points, &Cell::Pyramid([0, 1, 4, 3, 7])).unwrap();
+        assert!((mesh.volume() - volume).abs() < 1e-15);
+        assert_eq!(
+            mesh.blocks[0].type_names(),
+            vec![
+                (CellType::Tetrahedron, "b".to_owned()),
+                (CellType::Wedge, "b_layers".to_owned()),
+                (CellType::Pyramid, "b_pyramids".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_validation_catches_bad_sides_and_cells() {
+        let mut mesh = mixed();
+        mesh.blocks[0].wedges[0] = [3, 4, 5, 0, 1, 2];
+        mesh.side_sets[0].sides.push((0, 5)); // a tet has four sides
+        mesh.side_sets[0].sides.push((2, 5)); // a pyramid five
+        let problems = mesh.validate(10);
+        assert!(problems.contains(&MeshProblem::NotPositive { element: 1 }));
+        assert!(problems.contains(&MeshProblem::BadSide {
+            set: "floor".into(),
+            element: 0,
+            side: 5
+        }));
+        assert_eq!(problems.len(), 2, "{problems:?}");
     }
 }

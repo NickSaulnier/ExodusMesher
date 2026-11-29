@@ -179,10 +179,12 @@ mod tests {
                 Block {
                     name: "base part".into(),
                     tets: vec![[1, 2, 3, 4]],
+                    ..Block::default()
                 },
                 Block {
                     name: "cap".into(),
                     tets: vec![[2, 5, 3, 4]],
+                    ..Block::default()
                 },
             ],
             side_sets: Vec::new(),

@@ -48,14 +48,17 @@ fn sample() -> VolumeMesh {
             Block {
                 name: "left".into(),
                 tets: left,
+                ..Block::default()
             },
             Block {
                 name: "a_part_name_that_is_far_too_long_for_exodus".into(),
                 tets: right,
+                ..Block::default()
             },
             Block {
                 name: "empty".into(),
                 tets: Vec::new(),
+                ..Block::default()
             },
         ],
         side_sets: Vec::new(),
@@ -152,7 +155,7 @@ fn exodus_round_trip() {
                 .map(|c| [0, 1, 2, 3].map(|i| (c[i] - 1) as u32)),
         );
     }
-    assert_eq!(read_elements, mesh.elements().collect::<Vec<_>>());
+    assert_eq!(read_elements, mesh.tets().collect::<Vec<_>>());
 
     // Side sets: every side, rebuilt from the read-back connectivity, is a
     // face on the block's boundary whose normal points out of the block.
@@ -227,6 +230,7 @@ fn exodus_refuses_an_empty_mesh() {
         blocks: vec![Block {
             name: "e".into(),
             tets: Vec::new(),
+            ..Block::default()
         }],
         side_sets: vec![SideSet {
             name: "s".into(),
@@ -274,7 +278,7 @@ fn msh_round_trip() {
             }
         }
     }
-    assert_eq!(tets, mesh.elements().collect::<Vec<_>>());
+    assert_eq!(tets, mesh.tets().collect::<Vec<_>>());
     assert_eq!(triangles, 24);
     assert!(text.contains("3 1 \"left\""));
     assert!(text.contains("2 1 \"left_boundary\""));
@@ -303,7 +307,7 @@ fn vtu_round_trip() {
             [c[1], c[2], c[3], c[4]]
         })
         .collect();
-    assert_eq!(tets, mesh.elements().collect::<Vec<_>>());
+    assert_eq!(tets, mesh.tets().collect::<Vec<_>>());
     assert!(
         piece
             .cells
