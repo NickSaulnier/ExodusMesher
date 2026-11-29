@@ -24,32 +24,44 @@ fn vtk_type(kind: CellType) -> u8 {
 }
 const VTK_POLYHEDRON: u8 = 42;
 
-/// One part's boundary-layer prisms, for [`vtu_layers_text`].
+/// A cell array's value of a part's cell, from the cell's layer, wall face
+/// and whether it is a pyramid.
+type CellValue = dyn for<'p> Fn(&LayerPart<'p>, (u32, usize, u32)) -> u32;
+
+/// One part's boundary-layer cells, for [`vtu_layers_text`].
 #[derive(Debug, Clone, Copy)]
 pub struct LayerPart<'a> {
     /// The part's 1-based number.
     pub part: u32,
     pub points: &'a [[f64; 3]],
-    /// Each prism's bottom (oriented away from its top) and then its top.
-    pub prisms: &'a [[u32; 6]],
-    /// Each prism's layer (1 at the wall) and wall face.
-    pub layer: &'a [u32],
-    pub face: &'a [u32],
-    /// Per wall face, the layers built and the layers its columns allow.
+    /// The prisms in Exodus order (the bottom facing the top), each one's
+    /// layer (1 at the wall) and wall face.
+    pub wedges: &'a [[u32; 6]],
+    pub wedge_layer: &'a [u32],
+    pub wedge_face: &'a [u32],
+    /// The pyramids closing the steps (Exodus order, the base facing the
+    /// apex), each one's layer and the wall face whose prism it sits on.
+    pub pyramids: &'a [[u32; 5]],
+    pub pyramid_layer: &'a [u32],
+    pub pyramid_face: &'a [u32],
+    /// Per wall face, the layers it keeps and the layers its columns allow.
     pub face_built: &'a [u32],
     pub face_allowed: &'a [u32],
 }
 
-/// Render boundary-layer prisms as .vtu text: every prism a `VTK_WEDGE`
-/// (type 13; VTK's base is oriented towards the top, ours away from it, so
-/// both triangles are written reversed), the parts' points one after
-/// another, and cell arrays `part`,
-/// `layer`, `face_layers` (the layers its face got) and `face_allowed` (the
-/// layers its face's columns allow). Deterministic.
+/// Render boundary-layer cells as .vtu text: each part's prisms
+/// (`VTK_WEDGE`, 13) and then its pyramids (`VTK_PYRAMID`, 14), both in
+/// Exodus order, which is VTK's; the parts' points one after another; and
+/// cell arrays `part`, `layer`, `face_layers` (the layers its face keeps),
+/// `face_allowed` (the layers its face's columns allow) and `pyramid` (1
+/// for a pyramid). Deterministic.
 #[must_use]
 pub fn vtu_layers_text(parts: &[LayerPart<'_>]) -> String {
     let n_points: usize = parts.iter().map(|p| p.points.len()).sum();
-    let n_cells: usize = parts.iter().map(|p| p.prisms.len()).sum();
+    let n_cells: usize = parts
+        .iter()
+        .map(|p| p.wedges.len() + p.pyramids.len())
+        .sum();
     let mut s = String::new();
     let _ = writeln!(s, r#"<?xml version="1.0"?>"#);
     let _ = writeln!(
@@ -80,9 +92,14 @@ pub fn vtu_layers_text(parts: &[LayerPart<'_>]) -> String {
     );
     let mut base = 0u64;
     for part in parts {
-        for q in part.prisms {
-            for k in [0, 2, 1, 3, 5, 4] {
-                let _ = write!(s, " {}", base + u64::from(q[k]));
+        let cells = part
+            .wedges
+            .iter()
+            .map(|w| w.as_slice())
+            .chain(part.pyramids.iter().map(|y| y.as_slice()));
+        for c in cells {
+            for &v in c {
+                let _ = write!(s, " {}", base + u64::from(v));
             }
         }
         base += part.points.len() as u64;
@@ -92,43 +109,68 @@ pub fn vtu_layers_text(parts: &[LayerPart<'_>]) -> String {
         s,
         r#"        <DataArray type="Int64" Name="offsets" format="ascii">"#
     );
-    for k in 1..=n_cells {
-        let _ = write!(s, " {}", 6 * k);
+    let mut end = 0usize;
+    for part in parts {
+        for _ in part.wedges {
+            end += 6;
+            let _ = write!(s, " {end}");
+        }
+        for _ in part.pyramids {
+            end += 5;
+            let _ = write!(s, " {end}");
+        }
     }
     let _ = writeln!(s, " </DataArray>");
     let _ = write!(
         s,
         r#"        <DataArray type="UInt8" Name="types" format="ascii">"#
     );
-    for _ in 0..n_cells {
-        let _ = write!(s, " {VTK_WEDGE}");
+    for part in parts {
+        for _ in part.wedges {
+            let _ = write!(s, " {VTK_WEDGE}");
+        }
+        for _ in part.pyramids {
+            let _ = write!(s, " {VTK_PYRAMID}");
+        }
     }
     let _ = writeln!(s, " </DataArray>");
     let _ = writeln!(s, "      </Cells>");
     let _ = writeln!(s, r#"      <CellData Scalars="layer">"#);
-    let array = |s: &mut String, name: &str, value: &dyn Fn(&LayerPart<'_>, usize) -> u32| {
+    // Each cell's layer and wall face: the wedges', then the pyramids'.
+    let cells = |p: &LayerPart<'_>| -> Vec<(u32, usize, u32)> {
+        let wedges = p
+            .wedge_layer
+            .iter()
+            .zip(p.wedge_face)
+            .map(|(&k, &f)| (k, f as usize, 0));
+        let pyramids = p
+            .pyramid_layer
+            .iter()
+            .zip(p.pyramid_face)
+            .map(|(&k, &f)| (k, f as usize, 1));
+        wedges.chain(pyramids).collect()
+    };
+    let array = |s: &mut String, name: &str, value: &CellValue| {
         let _ = write!(
             s,
             r#"        <DataArray type="Int32" Name="{name}" format="ascii">"#
         );
         for part in parts {
-            for i in 0..part.prisms.len() {
-                let _ = write!(s, " {}", value(part, i));
+            for c in cells(part) {
+                let _ = write!(s, " {}", value(part, c));
             }
         }
         let _ = writeln!(s, " </DataArray>");
     };
-    let face = |p: &LayerPart<'_>, i: usize| p.face.get(i).copied().unwrap_or(0) as usize;
     array(&mut s, "part", &|p, _| p.part);
-    array(&mut s, "layer", &|p, i| {
-        p.layer.get(i).copied().unwrap_or(0)
+    array(&mut s, "layer", &|_, (k, _, _)| k);
+    array(&mut s, "face_layers", &|p, (_, f, _)| {
+        p.face_built.get(f).copied().unwrap_or(0)
     });
-    array(&mut s, "face_layers", &|p, i| {
-        p.face_built.get(face(p, i)).copied().unwrap_or(0)
+    array(&mut s, "face_allowed", &|p, (_, f, _)| {
+        p.face_allowed.get(f).copied().unwrap_or(0)
     });
-    array(&mut s, "face_allowed", &|p, i| {
-        p.face_allowed.get(face(p, i)).copied().unwrap_or(0)
-    });
+    array(&mut s, "pyramid", &|_, (_, _, y)| y);
     let _ = writeln!(s, "      </CellData>");
     let _ = writeln!(s, "    </Piece>");
     let _ = writeln!(s, "  </UnstructuredGrid>");
@@ -340,46 +382,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wedges_are_written_in_vtk_order() {
-        // One prism: its base (oriented down, away from the top) at z = 0,
-        // its top at z = 1. VTK wants the base towards the top: reversed.
+    fn layer_cells_are_written_in_vtk_order() {
+        // One prism in Exodus order (its bottom at z = 0 facing its top at
+        // z = 1, as VTK wants it), and a pyramid on its side y = 0.
         let points = [
             [0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
             [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
             [0.0, 0.0, 1.0],
-            [0.0, 1.0, 1.0],
             [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [0.5, -0.5, 0.5],
         ];
         let part = LayerPart {
             part: 2,
             points: &points,
-            prisms: &[[0, 1, 2, 3, 4, 5]],
-            layer: &[1],
-            face: &[0],
+            wedges: &[[0, 1, 2, 3, 4, 5]],
+            wedge_layer: &[1],
+            wedge_face: &[0],
+            pyramids: &[[0, 1, 4, 3, 6]],
+            pyramid_layer: &[1],
+            pyramid_face: &[0],
             face_built: &[3],
             face_allowed: &[4],
         };
         let s = vtu_layers_text(&[part]);
-        assert!(s.contains(r#"NumberOfPoints="6" NumberOfCells="1""#), "{s}");
+        assert!(s.contains(r#"NumberOfPoints="7" NumberOfCells="2""#), "{s}");
         assert!(
-            s.contains(r#"Name="connectivity" format="ascii"> 0 2 1 3 5 4 </DataArray>"#),
+            s.contains(r#"Name="connectivity" format="ascii"> 0 1 2 3 4 5 0 1 4 3 6 </DataArray>"#),
             "{s}"
         );
         assert!(
-            s.contains(r#"Name="types" format="ascii"> 13 </DataArray>"#),
+            s.contains(r#"Name="offsets" format="ascii"> 6 11 </DataArray>"#),
             "{s}"
         );
         assert!(
-            s.contains(r#"Name="part" format="ascii"> 2 </DataArray>"#),
+            s.contains(r#"Name="types" format="ascii"> 13 14 </DataArray>"#),
             "{s}"
         );
         assert!(
-            s.contains(r#"Name="face_layers" format="ascii"> 3 </DataArray>"#),
+            s.contains(r#"Name="part" format="ascii"> 2 2 </DataArray>"#),
             "{s}"
         );
         assert!(
-            s.contains(r#"Name="face_allowed" format="ascii"> 4 </DataArray>"#),
+            s.contains(r#"Name="face_layers" format="ascii"> 3 3 </DataArray>"#),
+            "{s}"
+        );
+        assert!(
+            s.contains(r#"Name="face_allowed" format="ascii"> 4 4 </DataArray>"#),
+            "{s}"
+        );
+        assert!(
+            s.contains(r#"Name="pyramid" format="ascii"> 0 1 </DataArray>"#),
             "{s}"
         );
     }

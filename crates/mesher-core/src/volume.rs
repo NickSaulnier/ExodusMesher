@@ -958,6 +958,62 @@ fn remeshed(
     }
 }
 
+/// The surface `r` remeshed at its element size, as the remesh ladder
+/// remeshes it, for boundary layers to grow from (Milestone 23): the first
+/// rung (snapped, then the others down to the plain remesher) whose surface
+/// passes the surface gate, with each face's model triangle kept; `Err`
+/// with each rung's reason when none does.
+pub fn remeshed_surface(
+    model: &SurfaceModel,
+    r: &RepairedPart,
+    config: &JobConfig,
+) -> Result<RepairedPart, String> {
+    let diagonal = Aabb::of_points(&r.points).diagonal();
+    let h = crate::sizes::part_size(r, config) * diagonal;
+    let field = size_field(model, r, h, config).unwrap_or_else(|| SizeField::uniform(h));
+    let groups = crate::features::face_groups(model, r);
+    let base = crate::features::remesh_params(r, config);
+    let mut reasons = Vec::new();
+    for (name, snap_strips, free_small_collapses) in [
+        ("snapped", true, true),
+        ("free collapses", false, true),
+        ("plain", false, false),
+    ] {
+        let params = RemeshParams {
+            snap_strips,
+            free_small_collapses,
+            ..base.clone()
+        };
+        let s = match remesh(&r.points, &r.faces, &groups, &|p| field.at(p), &params) {
+            Ok(s) => s,
+            Err(e) => {
+                reasons.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let surface = RepairedPart {
+            points: s.points,
+            faces: s.triangles,
+            vertex_origin: Vec::new(),
+            face_origin: s
+                .origin
+                .iter()
+                .map(|&o| r.face_origin.get(o as usize).copied().flatten())
+                .collect(),
+            ..r.clone()
+        };
+        let failures = gate_failures(&surface.points, &surface.faces, &Tolerances::default());
+        if failures.is_empty() {
+            return Ok(surface);
+        }
+        reasons.push(format!(
+            "{name}: the remeshed surface failed the surface gate: {}",
+            failures.join(", ")
+        ));
+    }
+    Err(reasons.join("; "))
+}
+
 /// The rung's name in one of `remeshed`'s entries, `name: why`.
 fn ladder_rung(entry: &str) -> String {
     entry.split(": ").next().unwrap_or(entry).to_owned()

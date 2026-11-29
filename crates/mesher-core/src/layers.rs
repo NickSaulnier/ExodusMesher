@@ -27,9 +27,19 @@
 //! prism that would invert or cross the surface or other layers (one
 //! `BL_COLLISION` warning per cause), and a face given fewer layers than
 //! asked because a column of its has fewer recorded too.
+//!
+//! Milestone 23, stage 2: the core's surface over the layers
+//! (`mesher_tet::layer_core::core_surface`): the walls' tops, the faces
+//! beside them lifted up the border columns, and pyramids on the steps
+//! between faces of different layers; faces given fewer layers so that it
+//! closes are one `BL_LAYERS_REDUCED` warning per cause.
 
 use std::collections::BTreeSet;
 
+/// The core's surface and the cells under it, as `mesher_tet::layer_core`
+/// gives them.
+pub use mesher_tet::layer_core::CoreSurface;
+use mesher_tet::layer_core::{Lowering, core_surface};
 /// The prisms built, as `mesher_tet::layers` gives them.
 pub use mesher_tet::layers::Layers;
 use mesher_tet::layers::{
@@ -191,16 +201,25 @@ pub fn part_layers(
     config: &JobConfig,
     log: &mut RecordLog,
 ) -> Option<LayersSummary> {
-    part_layer_mesh(model, r, config, log).map(|(s, _)| s)
+    part_layer_mesh(model, r, config, log).map(|m| m.summary)
 }
 
-/// [`part_layers`], with the prisms built.
+/// A part's layers: their summary, the prisms as built, and the core's
+/// surface over them with the cells kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartLayerMesh {
+    pub summary: LayersSummary,
+    pub layers: Layers,
+    pub core: CoreSurface,
+}
+
+/// [`part_layers`], with the prisms built and the core's surface.
 pub fn part_layer_mesh(
     model: &SurfaceModel,
     r: &RepairedPart,
     config: &JobConfig,
     log: &mut RecordLog,
-) -> Option<(LayersSummary, Layers)> {
+) -> Option<PartLayerMesh> {
     let controls = face_controls(model, r, config);
     let mut faces_of = vec![0u64; config.layers.len()];
     let mut vertices = BTreeSet::new();
@@ -244,7 +263,7 @@ pub fn part_layer_mesh(
         &asked,
         &HeightParams::default(),
     );
-    record_reductions(r, &columns.vertices, &heights, log);
+    record_reductions(r, &wall, &columns.vertices, &heights, log);
     let specs: Vec<ColumnSpec> = column_control
         .iter()
         .map(|c| {
@@ -261,6 +280,7 @@ pub fn part_layer_mesh(
         })
         .collect();
     let built = build_layers(&r.points, &r.faces, &wall, &columns, &heights, &specs);
+    let core = core_surface(&r.points, &r.faces, &wall, &built);
     let asked_layers: Vec<u32> = controls
         .iter()
         .map(|c| c.map_or(0, |c| config.layers[c].layers))
@@ -269,9 +289,10 @@ pub fn part_layer_mesh(
         .filter(|&f| built.face_allowed[f] < asked_layers[f])
         .collect();
     let full = (0..r.faces.len())
-        .filter(|&f| asked_layers[f] > 0 && built.face_built[f] == asked_layers[f])
+        .filter(|&f| asked_layers[f] > 0 && core.built[f] == asked_layers[f])
         .count();
     record_stops(r, &built, &asked_layers, &fewer, log);
+    record_lowered(r, &core, log);
     let patches = config
         .layers
         .iter()
@@ -303,13 +324,65 @@ pub fn part_layer_mesh(
         worst_lean_degrees: columns.worst_lean_degrees(),
         reduced_columns: heights.reduced() as u64,
         smallest_height_ratio: heights.smallest_ratio(),
-        prisms: built.prisms.len() as u64,
+        prisms: core.wedges.len() as u64,
         full_faces: full as u64,
         fewer_layer_faces: fewer.len() as u64,
         stopped_faces: built.stops.len() as u64,
+        lowered_faces: core.lowered.len() as u64,
+        pyramids: core.pyramids.len() as u64,
+        core_faces: core.triangles.len() as u64,
         controls: patches,
     };
-    Some((summary, built))
+    Some(PartLayerMesh {
+        summary,
+        layers: built,
+        core,
+    })
+}
+
+/// One `BL_LAYERS_REDUCED` warning per cause of faces being given fewer
+/// layers so that the core's surface closes, at the first face, listing
+/// them all.
+fn record_lowered(r: &RepairedPart, core: &CoreSurface, log: &mut RecordLog) {
+    for why in [
+        Lowering::Steps,
+        Lowering::Pyramid,
+        Lowering::Lifted,
+        Lowering::Surface,
+    ] {
+        let faces: Vec<&(u32, u32, u32, Lowering)> =
+            core.lowered.iter().filter(|l| l.3 == why).collect();
+        let Some(&&(first, _, _, _)) = faces.first() else {
+            continue;
+        };
+        let hint = match why {
+            Lowering::Steps => {
+                "around a column, the faces with fewer layers than some level were not side by side: the faces around it keep the fewest of them"
+            }
+            Lowering::Pyramid => {
+                "no pyramid could close the step beside these faces: they keep their neighbour's layers"
+            }
+            Lowering::Lifted => {
+                "a face without layers beside these would turn over where its vertices rise up the columns: they keep no layers"
+            }
+            Lowering::Surface => {
+                "the core's surface over these faces was not closed or crossed itself: they keep fewer layers"
+            }
+        };
+        let from = faces.iter().map(|l| l.1).max().unwrap_or(0);
+        let to = faces.iter().map(|l| l.2).min().unwrap_or(0);
+        log.push(
+            Record::new(DefectCode::BlLayersReduced, Stage::VolumeMesh)
+                .part(&r.name)
+                .measured("cause", why.as_str())
+                .measured("faces", faces.len() as u64)
+                .measured("built_layers", u64::from(from))
+                .measured("given_layers", u64::from(to))
+                .faces(model_faces(r, faces.iter().map(|l| l.0 as usize)))
+                .point(centroid(r, first as usize))
+                .hint(hint),
+        );
+    }
 }
 
 /// The centroid of face `f` of `r`.
@@ -383,28 +456,46 @@ fn model_faces(r: &RepairedPart, faces: impl Iterator<Item = usize>) -> Vec<u32>
 
 /// One `BL_LAYERS_REDUCED` warning per cause of reduction in the part, at
 /// its worst column (the smallest share of its asked height), with how many
-/// columns it reduced and their model vertices (those that came from one).
+/// columns it reduced, their model vertices (those that came from one) and
+/// the model triangles of the wall faces around them (so that a remeshed
+/// surface's columns, whose vertices came from none, are located too).
 fn record_reductions(
     r: &RepairedPart,
+    wall: &[bool],
     vertices: &[u32],
     heights: &mesher_tet::layers::Heights,
     log: &mut RecordLog,
 ) {
+    let mut faces_at: Vec<Vec<usize>> = vec![Vec::new(); r.points.len()];
+    for (f, t) in r.faces.iter().enumerate() {
+        if wall.get(f).copied().unwrap_or(false) {
+            for &v in t {
+                if let Some(list) = faces_at.get_mut(v as usize) {
+                    list.push(f);
+                }
+            }
+        }
+    }
     for why in [
         Reduction::Corner,
         Reduction::FacingLayers,
         Reduction::Gap,
         Reduction::Converging,
+        Reduction::Border,
         Reduction::Neighbour,
     ] {
         let mut count = 0u64;
         let mut worst: Option<(f64, usize)> = None;
         let mut located = Vec::new();
+        let mut around = Vec::new();
         for (i, &red) in heights.reductions.iter().enumerate() {
             if red != why {
                 continue;
             }
             count += 1;
+            if let Some(&v) = vertices.get(i) {
+                around.extend(faces_at.get(v as usize).into_iter().flatten().copied());
+            }
             if let Some(o) = vertices
                 .get(i)
                 .and_then(|&v| r.vertex_origin.get(v as usize).copied().flatten())
@@ -434,6 +525,9 @@ fn record_reductions(
             Reduction::Converging => {
                 "these columns converge (a concave region): they stop before the layers' faces shrink to half"
             }
+            Reduction::Border => {
+                "these columns are on the border of the faces with layers: they rise at most 0.3 of the way across the faces beside them, which the core's surface lifts to their tops"
+            }
             _ => "these columns are lowered so that heights change gradually beside reduced ones",
         };
         let mut rec = Record::new(DefectCode::BlLayersReduced, Stage::VolumeMesh)
@@ -444,6 +538,7 @@ fn record_reductions(
             .measured("given_height", heights.given[i])
             .measured("height_ratio", ratio)
             .vertex_set(located)
+            .faces(model_faces(r, around.into_iter()))
             .hint(hint);
         if let Some(&v) = vertices.get(i) {
             rec = rec.point(r.points[v as usize]);

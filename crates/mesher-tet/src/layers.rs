@@ -495,6 +495,11 @@ pub enum Reduction {
     /// A neighbouring column's reduction, spread so that heights change by
     /// at most `slope` times the distance between columns.
     Neighbour,
+    /// A border column, lowered so that the faces without layers beside it,
+    /// whose vertex it lifts to its top (Milestone 23), stay well shaped: it
+    /// rises at most `border_fraction` of the way to the opposite edge of
+    /// each of them.
+    Border,
 }
 
 impl Reduction {
@@ -508,6 +513,7 @@ impl Reduction {
             Reduction::Converging => "converging",
             Reduction::Corner => "corner",
             Reduction::Neighbour => "neighbour",
+            Reduction::Border => "border",
         }
     }
 }
@@ -526,6 +532,10 @@ pub struct HeightParams {
     /// The largest difference between neighbouring columns' heights, per
     /// unit of distance between them.
     pub slope: f64,
+    /// The share of the way to the opposite edge of each face without
+    /// layers beside it a border column may rise (its top replaces its
+    /// vertex in those faces, for the core's surface).
+    pub border_fraction: f64,
 }
 
 impl Default for HeightParams {
@@ -535,6 +545,7 @@ impl Default for HeightParams {
             free_fraction: 0.8,
             min_edge_ratio: 0.5,
             slope: 0.5,
+            border_fraction: 0.3,
         }
     }
 }
@@ -619,6 +630,21 @@ fn converging_limit(e: Point3, delta: Point3, q: f64) -> f64 {
     if h > 0.0 { h } else { f64::INFINITY }
 }
 
+/// How far `u` may move along `d` before the triangle `(u, p, q)` turns
+/// over: the distance, along `d` projected into its plane, to the line
+/// through `p` and `q`; `None` when `d` does not approach it.
+fn border_limit(u: Point3, p: Point3, q: Point3, d: Point3) -> Option<f64> {
+    let n = unit(cross(sub(p, u), sub(q, u)))?;
+    let e = sub(q, p);
+    let mut m = unit(cross(n, e))?;
+    if dot(m, sub(u, p)) < 0.0 {
+        m = scale(m, -1.0);
+    }
+    let distance = dot(m, sub(u, p));
+    let speed = -dot(d, m);
+    (speed > 1e-12 && distance > 0.0).then(|| distance / speed)
+}
+
 /// Lower column `i`'s height to `h`, for `why`, if that is lower.
 fn lower(i: usize, h: f64, why: Reduction, given: &mut [f64], reductions: &mut [Reduction]) {
     if h < given[i] {
@@ -633,7 +659,10 @@ fn lower(i: usize, h: f64, why: Reduction, given: &mut [f64], reductions: &mut [
 /// the first face met from inside) takes at most `gap_fraction` of the
 /// distance when that face has layers, `free_fraction` when not; columns
 /// that converge stop before an edge between them shrinks below
-/// `min_edge_ratio`; and the reductions spread to the neighbours, so that
+/// `min_edge_ratio`; a border column rises at most `border_fraction` of the
+/// way to the opposite edge of each face without layers around its vertex
+/// (along its direction, in that face's plane); and the reductions spread
+/// to the neighbours, so that
 /// heights change by at most `slope` times the distance between columns
 /// (shortest first, deterministic).
 #[must_use]
@@ -711,6 +740,26 @@ pub fn column_heights(
         let h = converging_limit(e, delta, params.min_edge_ratio);
         lower(a, h, Reduction::Converging, &mut given, &mut reductions);
         lower(b, h, Reduction::Converging, &mut given, &mut reductions);
+    }
+
+    // Border columns: the faces without layers around them, whose vertex
+    // each lifts to its top, keep their shape.
+    for (t, tri) in triangles.iter().enumerate() {
+        if is_wall(t) {
+            continue;
+        }
+        for k in 0..3 {
+            let Some(i) = index_of(tri[k]) else { continue };
+            if given[i] <= 0.0 {
+                continue;
+            }
+            let [u, p, q] =
+                [tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]].map(|v| points[v as usize]);
+            if let Some(h) = border_limit(u, p, q, columns.directions[i]) {
+                let h = params.border_fraction * h;
+                lower(i, h, Reduction::Border, &mut given, &mut reductions);
+            }
+        }
     }
 
     // Spread, shortest first: no column more than `slope` times the
@@ -796,6 +845,11 @@ pub struct Layers {
     /// The faces stopped below what their columns allow: the face, the
     /// first layer refused, and why.
     pub stops: Vec<(u32, u32, Stop)>,
+    /// The columns' wall vertices (ascending), each one's first point above
+    /// the wall in `points` (none without layers) and its layers.
+    pub column_vertices: Vec<u32>,
+    pub column_first: Vec<Option<u32>>,
+    pub column_layers: Vec<u32>,
 }
 
 impl Layers {
@@ -806,6 +860,29 @@ impl Layers {
             (0, _) | (_, None) => vertex,
             (k, Some(o)) => o + k - 1,
         }
+    }
+
+    /// The point at layer `k` (0: the vertex itself) of the column over
+    /// vertex `v`, as an index into `points`: `None` when `v` has no column
+    /// with that many layers (for `k` above 0).
+    #[must_use]
+    pub fn point(&self, v: u32, k: u32) -> Option<u32> {
+        if k == 0 {
+            return Some(v);
+        }
+        let c = self.column_vertices.binary_search(&v).ok()?;
+        let first = self.column_first.get(c).copied().flatten()?;
+        (k <= self.column_layers.get(c).copied().unwrap_or(0)).then(|| first + k - 1)
+    }
+
+    /// The layers of the column over vertex `v` (0 without one).
+    #[must_use]
+    pub fn layers_at(&self, v: u32) -> u32 {
+        self.column_vertices
+            .binary_search(&v)
+            .ok()
+            .and_then(|c| self.column_layers.get(c).copied())
+            .unwrap_or(0)
     }
 }
 
@@ -1028,6 +1105,9 @@ pub fn build_layers(
         face_allowed,
         face_built,
         stops,
+        column_vertices: columns.vertices.clone(),
+        column_first: offset,
+        column_layers: count,
     }
 }
 

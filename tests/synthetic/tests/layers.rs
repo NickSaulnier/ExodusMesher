@@ -247,8 +247,10 @@ fn controls_that_take_no_effect_are_recorded() {
 #[test]
 fn layers_that_do_not_fit_are_reduced_and_recorded() {
     // A slab 0.1 thick, its floor (z = 0, the first two triangles) the group
-    // `floor`: 5 layers of 0.01 growing by 1.5 ask for 0.13 there, and the
-    // ceiling (no layers) is 0.1 above, so the floor's columns get 0.08.
+    // `floor`: 5 layers of 0.01 growing by 1.5 ask for 0.13 there. The
+    // ceiling (no layers) 0.1 above would allow 0.08, but every column is on
+    // the floor's border, beside side faces 0.1 tall whose corner it lifts
+    // (Milestone 23): it rises at most 0.3 of them, 0.03.
     let slab = Solid::cuboid([0.0, 0.0, 0.0], [1.0, 1.0, 0.1]);
     let groups = (0..slab.tris.len())
         .map(|t| if t < 2 { "floor" } else { "other" }.to_owned())
@@ -266,10 +268,10 @@ fn layers_that_do_not_fit_are_reduced_and_recorded() {
     let asked = total_height(0.01, 1.5, 5);
     assert!((asked - 0.131_875).abs() < 1e-12);
     assert_eq!((s.faces, s.vertices, s.reduced_columns), (2, 4, 4));
-    // Compressed, not dropped: all five layers, in 0.08.
+    // Compressed, not dropped: all five layers, in 0.03.
     assert_eq!((s.prisms, s.full_faces, s.stopped_faces), (10, 2, 0));
     assert!(
-        (s.smallest_height_ratio - 0.08 / asked).abs() < 1e-9,
+        (s.smallest_height_ratio - 0.03 / asked).abs() < 1e-9,
         "{}",
         s.smallest_height_ratio
     );
@@ -280,15 +282,15 @@ fn layers_that_do_not_fit_are_reduced_and_recorded() {
         .collect();
     assert_eq!(records.len(), 1, "{records:?}");
     let r = records[0];
-    assert_eq!(r.measured["cause"], "gap");
+    assert_eq!(r.measured["cause"], "border");
     assert_eq!(r.measured["columns"], 4);
-    assert!((r.measured["given_height"].as_f64().unwrap() - 0.08).abs() < 1e-9);
+    assert!((r.measured["given_height"].as_f64().unwrap() - 0.03).abs() < 1e-9);
     assert_eq!(r.part.as_deref(), Some("slab"));
     assert!(r.location.point.is_some());
 
-    // Asked for less than fits: nothing reduced, no record.
+    // Asked for less than fits (0.022): nothing reduced, no record.
     let config = JobConfig {
-        layers: vec![control(Some("slab"), Some("floor"), 3, 0.01)],
+        layers: vec![control(Some("slab"), Some("floor"), 2, 0.01)],
         ..JobConfig::default()
     };
     let mut log = RecordLog::new();

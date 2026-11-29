@@ -9,11 +9,14 @@
 //! layers grow from the repaired surface as it is (not remeshed). One line
 //! per part (tab-separated, header first): faces and columns, border and
 //! corner columns, the worst lean, the columns reduced and the smallest
-//! height ratio, prisms, faces full, with fewer layers and stopped, the
+//! height ratio, prisms, faces full, with fewer layers and stopped, faces
+//! lowered for the core's surface, pyramids, the core's triangles, the
 //! `BL_` records by code, and the time. With `LAYERS_OUT=<dir>` each model's
-//! prisms are written there as `<model>.vtu`.
+//! prisms and pyramids are written there as `<model>.vtu`, and the core's
+//! surface (Milestone 23) as `<model>_core.obj`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
@@ -38,7 +41,7 @@ fn main() {
     let first: f64 = env("LAYERS_FIRST", 0.001);
     let out = std::env::var_os("LAYERS_OUT");
     println!(
-        "model\tpart\tfaces\tcolumns\tborder\tcorners\tworst_lean\treduced\tsmallest_ratio\tprisms\tfull\tfewer\tstopped\treduced_records\tcollision_records\tseconds"
+        "model\tpart\tfaces\tcolumns\tborder\tcorners\tworst_lean\treduced\tsmallest_ratio\tprisms\tfull\tfewer\tstopped\tlowered\tpyramids\tcore_faces\treduced_records\tcollision_records\tseconds"
     );
     for arg in std::env::args().skip(1) {
         let path = Path::new(&arg);
@@ -92,15 +95,16 @@ fn main() {
             };
             let mut records = RecordLog::new();
             let start = Instant::now();
-            let Some((s, l)) = part_layer_mesh(&model, r, &config, &mut records) else {
+            let Some(m) = part_layer_mesh(&model, r, &config, &mut records) else {
                 println!("{id}\t{}\tno layers", r.name);
                 continue;
             };
             let seconds = start.elapsed().as_secs_f64();
+            let s = &m.summary;
             let count =
                 |code: DefectCode| records.records().iter().filter(|x| x.code == code).count();
             println!(
-                "{id}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{seconds:.2}",
+                "{id}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{seconds:.2}",
                 r.name,
                 s.faces,
                 s.vertices,
@@ -113,27 +117,48 @@ fn main() {
                 s.full_faces,
                 s.fewer_layer_faces,
                 s.stopped_faces,
+                s.lowered_faces,
+                s.pyramids,
+                s.core_faces,
                 count(DefectCode::BlLayersReduced),
                 count(DefectCode::BlCollision),
             );
-            built.push((r.part as u32 + 1, l));
+            built.push((r.part as u32 + 1, m));
         }
         if let Some(dir) = &out {
             let parts: Vec<LayerPart<'_>> = built
                 .iter()
-                .map(|(part, l)| LayerPart {
+                .map(|(part, m)| LayerPart {
                     part: *part,
-                    points: &l.points,
-                    prisms: &l.prisms,
-                    layer: &l.prism_layer,
-                    face: &l.prism_face,
-                    face_built: &l.face_built,
-                    face_allowed: &l.face_allowed,
+                    points: &m.core.points,
+                    wedges: &m.core.wedges,
+                    wedge_layer: &m.core.wedge_layer,
+                    wedge_face: &m.core.wedge_face,
+                    pyramids: &m.core.pyramids,
+                    pyramid_layer: &m.core.pyramid_layer,
+                    pyramid_face: &m.core.pyramid_face,
+                    face_built: &m.core.built,
+                    face_allowed: &m.layers.face_allowed,
                 })
                 .collect();
-            let file = Path::new(dir).join(format!("{id}.vtu"));
             std::fs::create_dir_all(dir).unwrap();
+            let file = Path::new(dir).join(format!("{id}.vtu"));
             std::fs::write(&file, vtu_layers_text(&parts)).unwrap();
+            // The core's surface of each part, one object each.
+            let mut obj = String::new();
+            let mut base = 1usize;
+            for (part, m) in &built {
+                let _ = writeln!(obj, "o part{part}");
+                for p in &m.core.points {
+                    let _ = writeln!(obj, "v {} {} {}", p[0], p[1], p[2]);
+                }
+                for t in &m.core.triangles {
+                    let [a, b, c] = t.map(|v| v as usize + base);
+                    let _ = writeln!(obj, "f {a} {b} {c}");
+                }
+                base += m.core.points.len();
+            }
+            std::fs::write(Path::new(dir).join(format!("{id}_core.obj")), obj).unwrap();
         }
     }
 }

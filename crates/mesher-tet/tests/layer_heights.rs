@@ -35,6 +35,17 @@ fn square() -> Vec<[f64; 2]> {
     vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
 }
 
+/// The default heights without the border limit (Milestone 23: a border
+/// column rises at most 0.3 of the way across the faces beside it, which
+/// on these boxes, every column beside side walls as tall as the gap, would
+/// hide the limits these tests are about; `layer_core.rs` tests it).
+fn without_border() -> HeightParams {
+    HeightParams {
+        border_fraction: f64::INFINITY,
+        ..HeightParams::default()
+    }
+}
+
 fn run(p: &[Point3], t: &[[u32; 3]], wall: &[bool], asked: f64) -> (Columns, Heights) {
     let c = marching_directions(p, t, wall, &DirectionParams::default());
     let h = column_heights(
@@ -43,7 +54,7 @@ fn run(p: &[Point3], t: &[[u32; 3]], wall: &[bool], asked: f64) -> (Columns, Hei
         wall,
         &c,
         &vec![asked; c.vertices.len()],
-        &HeightParams::default(),
+        &without_border(),
     );
     (c, h)
 }
@@ -216,7 +227,7 @@ fn reductions_spread_to_the_neighbours() {
     let centre = c.vertices.binary_search(&id(5, 5)).unwrap();
     c.kinds[centre] = mesher_tet::layers::ColumnKind::Corner;
     let asked = vec![0.3; c.vertices.len()];
-    let h = column_heights(&p, &t, &wall, &c, &asked, &HeightParams::default());
+    let h = column_heights(&p, &t, &wall, &c, &asked, &without_border());
     assert_eq!(
         (h.given[centre], h.reductions[centre]),
         (0.0, Reduction::Corner)

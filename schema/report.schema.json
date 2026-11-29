@@ -993,6 +993,13 @@
             "$ref": "#/$defs/LayerPatch"
           }
         },
+        "core_faces": {
+          "description": "Triangles of the core's surface: the walls' tops, the faces beside\nthem lifted to the layers, the pyramids' sides, and the rest of the\npart's surface.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
         "corner_columns": {
           "description": "Columns with no direction leaning less than the limit (80 degrees)\nfrom every face with layers around them: sharp edges and corners the\nlayers must split or stop at.",
           "type": "integer",
@@ -1023,10 +1030,24 @@
           "format": "uint64",
           "minimum": 0
         },
-        "prisms": {
-          "description": "Prisms built (each face's layers).",
+        "lowered_faces": {
+          "description": "Faces given fewer layers than they were built with so that the\ncore's surface closes (Milestone 23): `BL_LAYERS_REDUCED` records\n(`steps`, `pyramid`, `lifted_face`, `core_surface`).",
           "type": "integer",
           "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "prisms": {
+          "description": "Prisms built (each face's layers, those it keeps).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pyramids": {
+          "description": "Pyramids closing the steps where faces beside each other keep\ndifferent layers.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
           "minimum": 0
         },
         "reduced_columns": {

@@ -161,32 +161,33 @@ fn process(
         .iter()
         .map(|r| mesher_core::features::part_features(model, r, &job.config))
         .collect();
-    let mut layers: Vec<(u32, mesher_core::layers::Layers)> = Vec::new();
+    let mut layers: Vec<(u32, mesher_core::layers::PartLayerMesh)> = Vec::new();
     for (r, f) in repaired.iter().zip(&features) {
         if let Some(p) = report.parts.get_mut(r.part) {
             p.repair = Some(r.summary);
             p.features = Some(f.summary(&r.points));
-            if let Some((summary, built)) =
-                mesher_core::layers::part_layer_mesh(model, r, &job.config, log)
-            {
-                p.layers = Some(summary);
-                layers.push((r.part as u32 + 1, built));
+            if let Some(m) = mesher_core::layers::part_layer_mesh(model, r, &job.config, log) {
+                p.layers = Some(m.summary.clone());
+                layers.push((r.part as u32 + 1, m));
             }
         }
     }
-    // The boundary-layer prisms, for inspection (Milestone 22; the mesh
+    // The boundary-layer prisms and pyramids, for inspection (the mesh
     // files hold the tets until the layers join the core).
-    if layers.iter().any(|(_, l)| !l.prisms.is_empty()) {
+    if layers.iter().any(|(_, m)| !m.core.wedges.is_empty()) {
         let parts: Vec<mesher_io::vtu::LayerPart<'_>> = layers
             .iter()
-            .map(|(part, l)| mesher_io::vtu::LayerPart {
+            .map(|(part, m)| mesher_io::vtu::LayerPart {
                 part: *part,
-                points: &l.points,
-                prisms: &l.prisms,
-                layer: &l.prism_layer,
-                face: &l.prism_face,
-                face_built: &l.face_built,
-                face_allowed: &l.face_allowed,
+                points: &m.core.points,
+                wedges: &m.core.wedges,
+                wedge_layer: &m.core.wedge_layer,
+                wedge_face: &m.core.wedge_face,
+                pyramids: &m.core.pyramids,
+                pyramid_layer: &m.core.pyramid_layer,
+                pyramid_face: &m.core.pyramid_face,
+                face_built: &m.core.built,
+                face_allowed: &m.layers.face_allowed,
             })
             .collect();
         files.push((

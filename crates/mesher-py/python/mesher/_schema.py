@@ -705,7 +705,7 @@ class LayersSummary:
     """Faces with all the layers their control asks for."""
 
     prisms: int
-    """Prisms built (each face's layers)."""
+    """Prisms built (each face's layers, those it keeps)."""
 
     reduced_columns: int
     """Columns given less height than their control asks (in a narrow gap,
@@ -732,6 +732,23 @@ class LayersSummary:
     it grows from, degrees.
     """
 
+    core_faces: int = 0
+    """Triangles of the core's surface: the walls' tops, the faces beside
+    them lifted to the layers, the pyramids' sides, and the rest of the
+    part's surface.
+    """
+
+    lowered_faces: int = 0
+    """Faces given fewer layers than they were built with so that the
+    core's surface closes (Milestone 23): `BL_LAYERS_REDUCED` records
+    (`steps`, `pyramid`, `lifted_face`, `core_surface`).
+    """
+
+    pyramids: int = 0
+    """Pyramids closing the steps where faces beside each other keep
+    different layers.
+    """
+
     @classmethod
     def _parse(cls, v: Mapping[str, Any]) -> LayersSummary:
         return cls(
@@ -748,6 +765,9 @@ class LayersSummary:
             stopped_faces=v["stopped_faces"],
             vertices=v["vertices"],
             worst_lean_degrees=float(v["worst_lean_degrees"]),
+            core_faces=v.get("core_faces", 0),
+            lowered_faces=v.get("lowered_faces", 0),
+            pyramids=v.get("pyramids", 0),
         )
 
 

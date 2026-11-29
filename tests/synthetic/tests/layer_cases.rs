@@ -13,12 +13,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mesher_core::diagnose::{Tolerances, check_part_pairs, diagnose, select_parts};
 use mesher_core::layers::{face_controls, part_layer_mesh};
+use mesher_core::mesh::{Cell, cell_volume};
 use mesher_core::repair::repair;
 use mesher_core::report::LayersSummary;
+use mesher_core::volume::remeshed_surface;
 use mesher_core::{DefectCode, JobConfig, LayerControl, RecordLog};
 use mesher_geom::intersect::faces_intersect;
 use mesher_geom::polygon::triangulate_polygon;
 use mesher_geom::predicates::orient3d;
+use mesher_geom::vec3::{cross, dot};
 use mesher_geom::winding::winding_number_brute;
 use mesher_geom::{Sign, TriangleSoup};
 use mesher_io::parse_obj;
@@ -106,6 +109,7 @@ fn walls(layers: u32, first: f64) -> JobConfig {
             reynolds: None,
             reference_length: None,
         }],
+        element_size: 0.06,
         ..JobConfig::default()
     }
 }
@@ -127,9 +131,12 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
         &mut log,
     )
     .unwrap();
-    let r = &parts[0];
+    // The layers grow from the surface remeshed at the element size, as the
+    // pipeline grows them (Milestone 23).
+    let r = &remeshed_surface(&model, &parts[0], config).unwrap();
     let mut log = RecordLog::new();
-    let (s, l) = part_layer_mesh(&model, r, config, &mut log).unwrap();
+    let m = part_layer_mesh(&model, r, config, &mut log).unwrap();
+    let (s, l, core) = (&m.summary, &m.layers, &m.core);
     let records = log.records();
     let of = |code: DefectCode, cause: &str| {
         records
@@ -163,7 +170,25 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
         .flat_map(|x| x.location.vertices.iter().copied())
         .collect();
     let face_origin = |f: usize| r.face_origin[f].unwrap();
-    let vertex_origin = |v: u32| r.vertex_origin[v as usize].unwrap();
+    // The model faces the height reductions list, around their columns.
+    let height_causes = [
+        "corner",
+        "facing_layers",
+        "gap",
+        "converging",
+        "border",
+        "neighbour",
+    ];
+    let height_faces: BTreeSet<u32> = layer_records()
+        .filter(|x| {
+            x.code == DefectCode::BlLayersReduced
+                && x.measured
+                    .get("cause")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|c| height_causes.contains(&c))
+        })
+        .flat_map(|x| x.location.faces.iter().copied())
+        .collect();
 
     // Every wall face with fewer layers than asked is listed by a record of
     // why: `fewer_layers` where its columns allow fewer, a `BL_COLLISION` of
@@ -172,8 +197,19 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
     let asked_of = |f: usize| controls[f].map_or(0, |c| config.layers[c].layers);
     for (f, c) in controls.iter().enumerate() {
         if c.is_none() {
-            assert_eq!(l.face_built[f], 0);
+            assert_eq!(core.built[f], 0);
             continue;
+        }
+        // Lowered so that the core's surface closes: listed by a record of
+        // why.
+        if core.built[f] < l.face_built[f] {
+            let lowered = core.lowered.iter().find(|x| x.0 as usize == f).unwrap();
+            assert!(
+                of(DefectCode::BlLayersReduced, lowered.3.as_str())
+                    .iter()
+                    .any(|x| x.location.faces.contains(&face_origin(f))),
+                "face {f} lowered, unlisted"
+            );
         }
         let asked = asked_of(f);
         if l.face_allowed[f] < asked {
@@ -237,13 +273,25 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
             }
         }
     }
+    // A column located by a height reduction: its model vertex listed, or
+    // the model face of a wall face around it.
+    let located_column = |v: u32| {
+        r.vertex_origin
+            .get(v as usize)
+            .copied()
+            .flatten()
+            .is_some_and(|o| listed_vertices.contains(&o))
+            || faces_at[&v]
+                .iter()
+                .any(|&f| height_faces.contains(&face_origin(f)))
+    };
     let (mut full, mut located) = (0, 0);
     for (&v, around) in &faces_at {
         let asked = around.iter().map(|&f| asked_of(f)).max().unwrap();
         let short: Vec<usize> = around
             .iter()
             .copied()
-            .filter(|&f| l.face_built[f] < asked_of(f))
+            .filter(|&f| core.built[f] < asked_of(f))
             .collect();
         let (k, top) = reach.get(&v).copied().unwrap_or((0, v));
         let height = {
@@ -261,7 +309,7 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
         }
         if lower {
             assert!(
-                listed_vertices.contains(&vertex_origin(v)),
+                located_column(v),
                 "vertex {v}'s column is lower ({height} of {total}), unlisted"
             );
         }
@@ -272,7 +320,7 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
             );
         }
         assert!(
-            listed_vertices.contains(&vertex_origin(v)) || !short.is_empty(),
+            located_column(v) || !short.is_empty(),
             "vertex {v} without its full layers, unlisted"
         );
         located += 1;
@@ -364,7 +412,63 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
     }
     assert!(inside > 0);
     assert!(!l.prisms.is_empty());
-    s
+
+    // The core's surface: closed, crossing nothing, and with the cells
+    // under it keeping the volume.
+    let q = &core.points;
+    let mut directed: BTreeMap<(u32, u32), usize> = BTreeMap::new();
+    for t in &core.triangles {
+        for k in 0..3 {
+            *directed.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
+        }
+    }
+    for (&(a, b), &n) in &directed {
+        assert!(
+            n == 1 && directed.get(&(b, a)) == Some(&1),
+            "core edge {a}-{b}"
+        );
+    }
+    let qat = |t: [u32; 3]| t.map(|v| q[v as usize]);
+    for i in 0..core.triangles.len() {
+        for j in i + 1..core.triangles.len() {
+            let (a, b) = (core.triangles[i], core.triangles[j]);
+            assert!(
+                !faces_intersect(a, qat(a), b, qat(b)),
+                "core triangles {i} and {j} cross"
+            );
+        }
+    }
+    let enclosed = |p: &[[f64; 3]], t: &[[u32; 3]]| -> f64 {
+        t.iter()
+            .map(|f| {
+                let [a, b, c] = f.map(|v| p[v as usize]);
+                dot(a, cross(b, c)) / 6.0
+            })
+            .sum()
+    };
+    let cells: f64 = core
+        .wedges
+        .iter()
+        .map(|&w| Cell::Wedge(w))
+        .chain(core.pyramids.iter().map(|&y| Cell::Pyramid(y)))
+        .map(|c| {
+            assert_eq!(c.is_valid(q), Some(true), "{c:?}");
+            cell_volume(q, &c).unwrap()
+        })
+        .sum();
+    let whole = enclosed(&r.points, &r.faces);
+    let left = enclosed(q, &core.triangles);
+    assert!(
+        (left + cells - whole).abs() < 1e-12 * whole,
+        "core {left} and cells {cells} against {whole}"
+    );
+    eprintln!(
+        "core: {} triangles, {} pyramids, {} faces lowered",
+        core.triangles.len(),
+        core.pyramids.len(),
+        core.lowered.len()
+    );
+    s.clone()
 }
 
 #[test]
@@ -379,9 +483,8 @@ fn an_l_shaped_duct() {
         [1.0, 2.0],
         [0.0, 2.0],
     ];
-    let (scene, sides) = extruded("duct", &l);
+    let (scene, _) = extruded("duct", &l);
     let s = check(&scene, &walls(5, 0.02));
-    assert_eq!(s.faces, sides);
     eprintln!("L duct: {s:?}");
 }
 
@@ -403,9 +506,8 @@ fn a_narrow_channel() {
         [1.0, 1.0],
         [0.0, 1.0],
     ];
-    let (scene, sides) = extruded("channel", &poly);
+    let (scene, _) = extruded("channel", &poly);
     let s = check(&scene, &walls(5, 0.005));
-    assert_eq!(s.faces, sides);
     assert!(s.reduced_columns > 0, "{s:?}");
     // 0.4 of 0.05 at most in the channel, of 0.0372 asked.
     assert!(s.smallest_height_ratio <= 0.02 / 0.037_2 + 1e-9, "{s:?}");
@@ -425,8 +527,7 @@ fn a_u_turn() {
         [1.0, 2.0],
         [0.0, 2.0],
     ];
-    let (scene, sides) = extruded("u", &u);
+    let (scene, _) = extruded("u", &u);
     let s = check(&scene, &walls(5, 0.02));
-    assert_eq!(s.faces, sides);
     eprintln!("U: {s:?}");
 }

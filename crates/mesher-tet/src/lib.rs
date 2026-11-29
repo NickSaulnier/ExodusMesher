@@ -10,6 +10,7 @@ mod fxhash;
 pub mod grade;
 mod graded;
 pub mod improve;
+pub mod layer_core;
 pub mod layers;
 pub mod prof;
 pub mod quality;

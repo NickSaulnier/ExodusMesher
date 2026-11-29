@@ -991,7 +991,7 @@ pub struct LayersSummary {
     /// The smallest share of its asked height a column is given (1 when
     /// none is reduced; 0 at a corner).
     pub smallest_height_ratio: f64,
-    /// Prisms built (each face's layers).
+    /// Prisms built (each face's layers, those it keeps).
     pub prisms: u64,
     /// Faces with all the layers their control asks for.
     pub full_faces: u64,
@@ -1003,6 +1003,20 @@ pub struct LayersSummary {
     /// invalid or crossing the surface or other layers: `BL_COLLISION`
     /// records.
     pub stopped_faces: u64,
+    /// Faces given fewer layers than they were built with so that the
+    /// core's surface closes (Milestone 23): `BL_LAYERS_REDUCED` records
+    /// (`steps`, `pyramid`, `lifted_face`, `core_surface`).
+    #[serde(default)]
+    pub lowered_faces: u64,
+    /// Pyramids closing the steps where faces beside each other keep
+    /// different layers.
+    #[serde(default)]
+    pub pyramids: u64,
+    /// Triangles of the core's surface: the walls' tops, the faces beside
+    /// them lifted to the layers, the pyramids' sides, and the rest of the
+    /// part's surface.
+    #[serde(default)]
+    pub core_faces: u64,
     /// Each control that covers some of the part's faces, in the order
     /// listed.
     pub controls: Vec<LayerPatch>,
