@@ -108,6 +108,7 @@ defect_codes! {
     BlControlIgnored = "BL_CONTROL_IGNORED", Warning, "A boundary-layer control took no effect";
     BlLayersReduced = "BL_LAYERS_REDUCED", Warning, "Boundary layers are thinner than asked where they do not fit";
     BlCollision = "BL_COLLISION", Warning, "A boundary layer would collide or invert, so its face stops below it";
+    BlJoinFailed = "BL_JOIN_FAILED", Warning, "Boundary layers could not be joined to the tet core where they were built";
     MeshRecoveryFailed = "MESH_RECOVERY_FAILED", Error, "Constrained Delaunay could not recover a facet";
     MeshBudgetExceeded = "MESH_BUDGET_EXCEEDED", Error, "Steiner-point or element budget hit";
     GeoCapacityExceeded = "GEO_CAPACITY_EXCEEDED", Fatal, "Part too large for 32-bit vertex and face indices";
@@ -1004,19 +1005,39 @@ pub struct LayersSummary {
     /// records.
     pub stopped_faces: u64,
     /// Faces given fewer layers than they were built with so that the
-    /// core's surface closes (Milestone 23): `BL_LAYERS_REDUCED` records
-    /// (`steps`, `pyramid`, `lifted_face`, `core_surface`).
+    /// core's surface is clean (Milestone 23): `BL_LAYERS_REDUCED` records
+    /// (`lifted_face`, `invalid_cell`, `core_surface`).
     #[serde(default)]
     pub lowered_faces: u64,
-    /// Pyramids closing the steps where faces beside each other keep
-    /// different layers.
+    /// Faces some of whose corners keep fewer layers than they do (a
+    /// column keeps the fewest of the faces around it), so the layers ramp
+    /// down across them: a `BL_LAYERS_REDUCED` record (`ramp`).
+    #[serde(default)]
+    pub ramped_faces: u64,
+    /// Pyramids and tets in the layers, where a face's columns keep
+    /// different layers (above its lowest corner).
     #[serde(default)]
     pub pyramids: u64,
-    /// Triangles of the core's surface: the walls' tops, the faces beside
-    /// them lifted to the layers, the pyramids' sides, and the rest of the
-    /// part's surface.
+    #[serde(default)]
+    pub layer_tets: u64,
+    /// Triangles of the core's surface: the part's surface with every
+    /// column vertex moved up its column.
     #[serde(default)]
     pub core_faces: u64,
+    /// Whether the layers were joined to the tet core: false when the join
+    /// failed (`BL_JOIN_FAILED`) and the part keeps no layers.
+    #[serde(default)]
+    pub joined: bool,
+    /// The core's tets, joined to the layers.
+    #[serde(default)]
+    pub core_tets: u64,
+    /// Steiner points the core's mesh put on its surface over the layers
+    /// (to recover it), and the layer cells split into cones from their
+    /// centres to take them, so that the join stays face to face.
+    #[serde(default)]
+    pub steiner_points: u64,
+    #[serde(default)]
+    pub coned_cells: u64,
     /// Each control that covers some of the part's faces, in the order
     /// listed.
     pub controls: Vec<LayerPatch>,

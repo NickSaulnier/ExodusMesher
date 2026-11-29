@@ -13,7 +13,11 @@
 //! lowered for the core's surface, pyramids, the core's triangles, the
 //! `BL_` records by code, and the time. With `LAYERS_OUT=<dir>` each model's
 //! prisms and pyramids are written there as `<model>.vtu`, and the core's
-//! surface (Milestone 23) as `<model>_core.obj`.
+//! surface (Milestone 23) as `<model>_core.obj`. With `LAYERS_JOIN=1` the
+//! layers grow from the surface remeshed at the element size and are joined
+//! to the tet core (`mesher_core::join::part_join`): the line also says
+//! whether they joined, the core's tets and the `BL_JOIN_FAILED` records,
+//! and `<model>.vtu` holds the core's tets too.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
 use std::fmt::Write as _;
@@ -21,6 +25,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use mesher_core::diagnose::{Tolerances, check_part_pairs, diagnose, select_parts};
+use mesher_core::join::{Joined, part_join};
 use mesher_core::layers::part_layer_mesh;
 use mesher_core::repair::repair;
 use mesher_core::{DefectCode, JobConfig, LayerControl, RecordLog};
@@ -40,8 +45,9 @@ fn main() {
     let growth: f64 = env("LAYERS_GROWTH", 1.2);
     let first: f64 = env("LAYERS_FIRST", 0.001);
     let out = std::env::var_os("LAYERS_OUT");
+    let join = std::env::var_os("LAYERS_JOIN").is_some_and(|v| v == "1");
     println!(
-        "model\tpart\tfaces\tcolumns\tborder\tcorners\tworst_lean\treduced\tsmallest_ratio\tprisms\tfull\tfewer\tstopped\tlowered\tpyramids\tcore_faces\treduced_records\tcollision_records\tseconds"
+        "model\tpart\tfaces\tcolumns\tborder\tcorners\tworst_lean\treduced\tsmallest_ratio\tprisms\tfull\tfewer\tstopped\tlowered\tpyramids\tcore_faces\treduced_records\tcollision_records\tjoined\tcore_tets\tsteiner\tconed\tpyramids_tets\tjoin_records\tseconds"
     );
     for arg in std::env::args().skip(1) {
         let path = Path::new(&arg);
@@ -95,16 +101,38 @@ fn main() {
             };
             let mut records = RecordLog::new();
             let start = Instant::now();
-            let Some(m) = part_layer_mesh(&model, r, &config, &mut records) else {
-                println!("{id}\t{}\tno layers", r.name);
-                continue;
+            let (m, cells) = if join {
+                let Some(pj) = part_join(&model, r, &config, &mut records) else {
+                    println!("{id}\t{}\tno layers", r.name);
+                    continue;
+                };
+                let joined = pj
+                    .joined
+                    .unwrap_or_else(|| Joined::of_layers(&pj.layers.core));
+                (pj.layers, joined)
+            } else {
+                let Some(m) = part_layer_mesh(&model, r, &config, &mut records) else {
+                    println!("{id}\t{}\tno layers", r.name);
+                    continue;
+                };
+                let joined = Joined::of_layers(&m.core);
+                (m, joined)
             };
             let seconds = start.elapsed().as_secs_f64();
+            if std::env::var_os("LAYERS_DEBUG").is_some() {
+                for x in records
+                    .records()
+                    .iter()
+                    .filter(|x| x.code == DefectCode::BlJoinFailed)
+                {
+                    eprintln!("{id}: {:?}", x.measured);
+                }
+            }
             let s = &m.summary;
             let count =
                 |code: DefectCode| records.records().iter().filter(|x| x.code == code).count();
             println!(
-                "{id}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{seconds:.2}",
+                "{id}\t{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}/{}\t{}\t{seconds:.2}",
                 r.name,
                 s.faces,
                 s.vertices,
@@ -122,23 +150,21 @@ fn main() {
                 s.core_faces,
                 count(DefectCode::BlLayersReduced),
                 count(DefectCode::BlCollision),
+                s.joined,
+                s.core_tets,
+                s.steiner_points,
+                s.coned_cells,
+                s.pyramids,
+                s.layer_tets,
+                count(DefectCode::BlJoinFailed),
             );
-            built.push((r.part as u32 + 1, m));
+            built.push((r.part as u32 + 1, m, cells));
         }
         if let Some(dir) = &out {
             let parts: Vec<LayerPart<'_>> = built
                 .iter()
-                .map(|(part, m)| LayerPart {
-                    part: *part,
-                    points: &m.core.points,
-                    wedges: &m.core.wedges,
-                    wedge_layer: &m.core.wedge_layer,
-                    wedge_face: &m.core.wedge_face,
-                    pyramids: &m.core.pyramids,
-                    pyramid_layer: &m.core.pyramid_layer,
-                    pyramid_face: &m.core.pyramid_face,
-                    face_built: &m.core.built,
-                    face_allowed: &m.layers.face_allowed,
+                .map(|(part, m, cells)| {
+                    LayerPart::of_joined(*part, cells, &m.core.built, &m.layers.face_allowed)
                 })
                 .collect();
             std::fs::create_dir_all(dir).unwrap();
@@ -147,7 +173,7 @@ fn main() {
             // The core's surface of each part, one object each.
             let mut obj = String::new();
             let mut base = 1usize;
-            for (part, m) in &built {
+            for (part, m, _) in &built {
                 let _ = writeln!(obj, "o part{part}");
                 for p in &m.core.points {
                     let _ = writeln!(obj, "v {} {} {}", p[0], p[1], p[2]);

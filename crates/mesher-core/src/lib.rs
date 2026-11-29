@@ -5,6 +5,7 @@ pub mod diagnose;
 pub mod dual;
 pub mod exit;
 pub mod features;
+pub mod join;
 pub mod layers;
 pub mod mesh;
 pub mod model;

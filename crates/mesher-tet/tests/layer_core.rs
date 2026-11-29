@@ -1,9 +1,11 @@
 //! Milestone 23, stage 2: the core's surface over the boundary layers,
 //! checked independently of its construction: closed (every edge in two
 //! triangles of opposite direction), crossing nothing (every pair of
-//! triangles, exact), every wedge and pyramid valid (every corner, exact),
-//! and the volume kept: the core's (by its surface) and the cells' add up
-//! to the input's.
+//! triangles, exact), every wedge, pyramid and tet in the layers valid
+//! (every corner, exact), and the volume kept: the core's (by its surface)
+//! and the cells' add up to the input's. Where faces beside each other were
+//! built with different layers, the columns between them keep the fewest
+//! and the layers ramp down across the higher face (collapsed prisms).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -14,7 +16,7 @@ use mesher_geom::Sign;
 use mesher_geom::intersect::faces_intersect;
 use mesher_geom::predicates::orient3d;
 use mesher_geom::vec3::{add, cross, dot, scale, sub};
-use mesher_tet::layer_core::{CoreFace, CoreSurface, Lowering, core_surface};
+use mesher_tet::layer_core::{CoreFace, CoreSurface, core_surface};
 use mesher_tet::layers::{
     ColumnSpec, DirectionParams, HeightParams, Heights, Layers, Reduction, build_layers,
     column_heights, marching_directions,
@@ -143,6 +145,8 @@ const PYRAMID: [&[usize]; 5] = [
     &[0, 3, 2, 1],
 ];
 
+const TET: [&[usize]; 4] = [&[0, 1, 3], &[1, 2, 3], &[0, 3, 2], &[0, 2, 1]];
+
 /// Check `core` on the exit criterion's terms; the number of pyramids.
 fn check(p: &[Point3], t: &[[u32; 3]], core: &CoreSurface) -> usize {
     let q = &core.points;
@@ -189,6 +193,9 @@ fn check(p: &[Point3], t: &[[u32; 3]], core: &CoreSurface) -> usize {
             );
         }
     }
+    for t in &core.tets {
+        assert!(positive(t[0], t[1], t[2], t[3]), "tet {t:?}");
+    }
     // The volume kept.
     let cells: f64 = core
         .wedges
@@ -199,6 +206,11 @@ fn check(p: &[Point3], t: &[[u32; 3]], core: &CoreSurface) -> usize {
             .pyramids
             .iter()
             .map(|y| cell_volume(q, y, &PYRAMID))
+            .sum::<f64>()
+        + core
+            .tets
+            .iter()
+            .map(|t| cell_volume(q, t, &TET))
             .sum::<f64>();
     let whole = enclosed(p, t);
     let left = enclosed(q, &core.triangles);
@@ -260,31 +272,37 @@ fn a_floor_with_full_layers_lifts_the_walls_beside_it() {
 }
 
 #[test]
-fn a_stair_step_is_closed_by_pyramids() {
+fn a_stair_step_ramps_down_across_the_faces_beside_it() {
     let (p, t, floor) = floor_box(4, 1.0);
     let wall: Vec<bool> = (0..t.len()).map(|f| f < floor).collect();
     let (_, mut l) = layered(&p, &t, &wall, 0.1, 3);
     // The two triangles of an inner square and the two of its neighbour
-    // keep one layer: steps of two layers on their other edges.
+    // keep one layer: their columns' levels are 1, so the faces around them
+    // ramp from 1 up to 3.
     for f in [10, 11, 12, 13] {
         l.face_built[f] = 1;
     }
     let core = core_surface(&p, &t, &wall, &l);
     let pyramids = check(&p, &t, &core);
     assert!(core.lowered.is_empty(), "{:?}", core.lowered);
-    // Each step edge of the four faces gets two pyramids (layers 2 and 3).
-    assert!(pyramids > 0 && pyramids % 2 == 0, "{pyramids}");
+    assert!(pyramids > 0 && !core.tets.is_empty(), "{pyramids}");
+    // Above layer 1 only where a face has rising columns.
     assert!(core.pyramid_layer.iter().all(|&k| k == 2 || k == 3));
-    assert_eq!(core.wedges.len(), 3 * floor - 4 * 2);
+    assert!(core.tet_layer.iter().all(|&k| k == 2 || k == 3));
+    let ramped = core.ramped(&t, &l);
+    assert!(!ramped.is_empty());
+    assert!(ramped.iter().all(|&f| ![10, 11, 12, 13].contains(&f)));
+    // The core's surface keeps the input's triangles: no step.
+    assert_eq!(core.triangles.len(), t.len());
 }
 
 #[test]
-fn a_stair_step_at_the_border_lifts_its_neighbours_by_chains() {
+fn a_stair_step_at_the_border_ramps_the_walls_beside_it() {
     let (p, t, floor) = floor_box(4, 1.0);
     let wall: Vec<bool> = (0..t.len()).map(|f| f < floor).collect();
     let (_, mut l) = layered(&p, &t, &wall, 0.1, 3);
-    // The corner square (0, 0) and the one beside it along y = 0 keep one
-    // layer: the side walls beside them meet columns at two levels.
+    // The corner square (0, 0) and the one beside it keep one layer: the
+    // side walls beside them meet columns at level 1 and 3.
     for f in [0, 1, 8, 9] {
         l.face_built[f] = 1;
     }
@@ -292,55 +310,26 @@ fn a_stair_step_at_the_border_lifts_its_neighbours_by_chains() {
     let pyramids = check(&p, &t, &core);
     assert!(core.lowered.is_empty(), "{:?}", core.lowered);
     assert!(pyramids > 0);
-    // Some side wall cut into more than one piece: a chain of column
-    // points where its border vertex meets two levels.
-    let lifted = core
-        .origin
-        .iter()
-        .filter(|o| matches!(o, CoreFace::Lifted { .. }))
-        .count();
-    assert!(lifted > t.len() - floor, "{lifted}");
+    assert_eq!(core.triangles.len(), t.len());
 }
 
 #[test]
-fn alternating_steps_around_a_column_are_levelled() {
+fn alternating_heights_around_a_column_take_the_fewest() {
     let (p, t, floor) = floor_box(4, 1.0);
     let wall: Vec<bool> = (0..t.len()).map(|f| f < floor).collect();
     let (_, mut l) = layered(&p, &t, &wall, 0.1, 3);
     // Around the centre vertex (2, 2): its faces alternately 3 and 1
-    // layers, so below layer 3 the short ones are not one run.
+    // layers: its column's level is 1, each face ramps down to it.
     let centre = 2 * 5 + 2;
     let around: Vec<usize> = (0..floor).filter(|&f| t[f].contains(&centre)).collect();
     assert_eq!(around.len(), 6);
-    // In order around the vertex: alternate by position in that order.
-    let mut order = vec![around[0]];
-    while order.len() < around.len() {
-        let f = *order.last().unwrap();
-        let k = t[f].iter().position(|&v| v == centre).unwrap();
-        let w = t[f][(k + 2) % 3];
-        let g = around
-            .iter()
-            .copied()
-            .find(|&g| {
-                let j = t[g].iter().position(|&v| v == centre).unwrap();
-                t[g][(j + 1) % 3] == w
-            })
-            .unwrap();
-        order.push(g);
-    }
-    for (i, &f) in order.iter().enumerate() {
+    for (i, &f) in around.iter().enumerate() {
         l.face_built[f] = if i % 2 == 0 { 3 } else { 1 };
     }
     let core = core_surface(&p, &t, &wall, &l);
     check(&p, &t, &core);
-    // The three faces with three layers lowered to one, for the steps.
-    let lowered: Vec<(u32, u32, u32, Lowering)> = core.lowered.clone();
-    assert_eq!(lowered.len(), 3, "{lowered:?}");
-    assert!(
-        lowered
-            .iter()
-            .all(|&(_, from, to, why)| (from, to, why) == (3, 1, Lowering::Steps))
-    );
+    assert!(core.lowered.is_empty(), "{:?}", core.lowered);
+    assert_eq!(core.level(&l, centre), 1);
 }
 
 #[test]
@@ -361,7 +350,7 @@ fn border_columns_rise_at_most_a_share_of_the_faces_beside_them() {
 }
 
 #[test]
-fn a_cube_with_a_thicker_lid_steps_down_at_its_edges() {
+fn a_cube_with_a_thicker_lid_keeps_the_sides_layers_at_its_corners() {
     // Every face of a unit cube with layers: the lid's 5, the others 3, so
     // the lid's layers 4 and 5 step down to the sides along its edges.
     let (p, t, floor) = floor_box(1, 1.0);
@@ -390,10 +379,12 @@ fn a_cube_with_a_thicker_lid_steps_down_at_its_edges() {
     assert_eq!(l.face_built.iter().filter(|&&b| b == 5).count(), 2);
     assert!(l.stops.is_empty());
     let core = core_surface(&p, &t, &wall, &l);
-    // Each of the lid's four edges steps down two layers: a pyramid on each
-    // of its prisms' sides there. Where they meet the sides' tops the free
-    // space is a narrow wedge, so the apexes are low.
-    assert_eq!(check(&p, &t, &core), 4 * 2);
+    // Every vertex of the lid is also a side's, whose 3 layers its column
+    // keeps: the lid's faces ramp to nothing above 3, so 3 layers
+    // everywhere, the lid's two faces recorded as ramped.
+    assert_eq!(check(&p, &t, &core), 0);
     assert!(core.lowered.is_empty(), "{:?}", core.lowered);
+    assert_eq!(core.wedges.len(), 12 * 3);
+    assert_eq!(core.ramped(&t, &l).len(), 2);
     let _ = floor;
 }

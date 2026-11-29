@@ -494,7 +494,9 @@ fn layer_controls_are_summarized_and_unused_ones_recorded() {
     let report = run.report_file.unwrap();
     let p = &report.parts[0];
     let layers = p.layers.as_ref().unwrap();
-    assert_eq!(layers.faces, p.triangles);
+    // The layers grow from the cube remeshed at the element size, every
+    // face of it.
+    assert!(layers.faces > p.triangles, "{layers:?}");
     assert_eq!(layers.controls.len(), 1);
     let c = &layers.controls[0];
     assert_eq!((c.control, c.layers, c.first_height), (1, 4, 0.01));
@@ -508,10 +510,18 @@ fn layer_controls_are_summarized_and_unused_ones_recorded() {
     assert_eq!(ignored[0].measured["control"], 2);
     // The mesh files are the tet mesh, as without layers.
     assert!(dir.path().join("mesh.exo").exists());
-    // The prisms, for inspection: 12 faces of 4 layers, VTK wedges.
+    // The layers joined to the tet core, for inspection: every face's 4
+    // layers (more prisms where Steiner points were carried down), and the
+    // core's tets.
+    assert!(layers.joined && layers.core_tets > 0, "{layers:?}");
+    assert!(layers.prisms >= 4 * layers.faces, "{layers:?}");
     let vtu = std::fs::read_to_string(dir.path().join("layers.vtu")).unwrap();
-    assert!(vtu.contains(r#"NumberOfCells="48""#), "{}", &vtu[..300]);
-    assert_eq!(layers.prisms, 48);
+    let cells = layers.prisms + layers.pyramids + layers.layer_tets + layers.core_tets;
+    assert!(
+        vtu.contains(&format!(r#"NumberOfCells="{cells}""#)),
+        "{}",
+        &vtu[..300]
+    );
 }
 
 #[test]

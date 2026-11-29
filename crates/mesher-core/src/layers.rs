@@ -29,10 +29,12 @@
 //! asked because a column of its has fewer recorded too.
 //!
 //! Milestone 23, stage 2: the core's surface over the layers
-//! (`mesher_tet::layer_core::core_surface`): the walls' tops, the faces
-//! beside them lifted up the border columns, and pyramids on the steps
-//! between faces of different layers; faces given fewer layers so that it
-//! closes are one `BL_LAYERS_REDUCED` warning per cause.
+//! (`mesher_tet::layer_core::core_surface`): the surface with every column
+//! vertex moved up to its level (the fewest layers of the faces around it),
+//! the cells under each face collapsing to pyramids and tets where its
+//! columns' levels differ; faces whose corners keep fewer layers are one
+//! `BL_LAYERS_REDUCED` warning (`ramp`), and faces given fewer layers so
+//! that the surface is clean one per cause.
 
 use std::collections::BTreeSet;
 
@@ -292,7 +294,7 @@ pub fn part_layer_mesh(
         .filter(|&f| asked_layers[f] > 0 && core.built[f] == asked_layers[f])
         .count();
     record_stops(r, &built, &asked_layers, &fewer, log);
-    record_lowered(r, &core, log);
+    record_lowered(r, &built, &core, log);
     let patches = config
         .layers
         .iter()
@@ -330,7 +332,13 @@ pub fn part_layer_mesh(
         stopped_faces: built.stops.len() as u64,
         lowered_faces: core.lowered.len() as u64,
         pyramids: core.pyramids.len() as u64,
+        layer_tets: core.tets.len() as u64,
+        ramped_faces: core.ramped(&r.faces, &built).len() as u64,
         core_faces: core.triangles.len() as u64,
+        joined: false,
+        core_tets: 0,
+        steiner_points: 0,
+        coned_cells: 0,
         controls: patches,
     };
     Some(PartLayerMesh {
@@ -343,30 +351,41 @@ pub fn part_layer_mesh(
 /// One `BL_LAYERS_REDUCED` warning per cause of faces being given fewer
 /// layers so that the core's surface closes, at the first face, listing
 /// them all.
-fn record_lowered(r: &RepairedPart, core: &CoreSurface, log: &mut RecordLog) {
-    for why in [
-        Lowering::Steps,
-        Lowering::Pyramid,
-        Lowering::Lifted,
-        Lowering::Surface,
-    ] {
+fn record_lowered(r: &RepairedPart, layers: &Layers, core: &CoreSurface, log: &mut RecordLog) {
+    // Faces whose corners keep fewer layers than they do (a column's level
+    // is the fewest of the faces around it): the layers ramp down across
+    // them.
+    let ramped = core.ramped(&r.faces, layers);
+    if let Some(&first) = ramped.first() {
+        let fewest = ramped
+            .iter()
+            .flat_map(|&f| r.faces[f as usize].iter().map(|&v| core.level(layers, v)))
+            .min()
+            .unwrap_or(0);
+        log.push(
+            Record::new(DefectCode::BlLayersReduced, Stage::VolumeMesh)
+                .part(&r.name)
+                .measured("cause", "ramp")
+                .measured("faces", ramped.len() as u64)
+                .measured("fewest_layers", u64::from(fewest))
+                .faces(model_faces(r, ramped.iter().map(|&f| f as usize)))
+                .point(centroid(r, first as usize))
+                .hint("a neighbour of these faces has fewer layers: their columns there keep the neighbour's, so the layers ramp down across them (the cells above the lower corners pyramids and tets)"),
+        );
+    }
+    for why in [Lowering::Lifted, Lowering::Cell, Lowering::Surface] {
         let faces: Vec<&(u32, u32, u32, Lowering)> =
             core.lowered.iter().filter(|l| l.3 == why).collect();
         let Some(&&(first, _, _, _)) = faces.first() else {
             continue;
         };
         let hint = match why {
-            Lowering::Steps => {
-                "around a column, the faces with fewer layers than some level were not side by side: the faces around it keep the fewest of them"
-            }
-            Lowering::Pyramid => {
-                "no pyramid could close the step beside these faces: they keep their neighbour's layers"
-            }
             Lowering::Lifted => {
-                "a face without layers beside these would turn over where its vertices rise up the columns: they keep no layers"
+                "a face without layers beside these would turn over where its vertices rise up the columns: they keep a layer fewer, again until it does not"
             }
+            Lowering::Cell => "a cell under these faces was not valid: they keep fewer layers",
             Lowering::Surface => {
-                "the core's surface over these faces was not closed or crossed itself: they keep fewer layers"
+                "the core's surface over these faces crossed itself: they keep a layer fewer, again until it does not"
             }
         };
         let from = faces.iter().map(|l| l.1).max().unwrap_or(0);

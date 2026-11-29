@@ -24,6 +24,34 @@ fn vtk_type(kind: CellType) -> u8 {
 }
 const VTK_POLYHEDRON: u8 = 42;
 
+impl<'a> LayerPart<'a> {
+    /// Part `part`'s cells as joined (`mesher_core::join::Joined`), with
+    /// each wall face's layers kept and allowed.
+    #[must_use]
+    pub fn of_joined(
+        part: u32,
+        joined: &'a mesher_core::join::Joined,
+        face_built: &'a [u32],
+        face_allowed: &'a [u32],
+    ) -> LayerPart<'a> {
+        LayerPart {
+            part,
+            points: &joined.points,
+            tets: &joined.tets,
+            tet_layer: &joined.tet_layer,
+            tet_face: &joined.tet_face,
+            wedges: &joined.wedges,
+            wedge_layer: &joined.wedge_layer,
+            wedge_face: &joined.wedge_face,
+            pyramids: &joined.pyramids,
+            pyramid_layer: &joined.pyramid_layer,
+            pyramid_face: &joined.pyramid_face,
+            face_built,
+            face_allowed,
+        }
+    }
+}
+
 /// A cell array's value of a part's cell, from the cell's layer, wall face
 /// and whether it is a pyramid.
 type CellValue = dyn for<'p> Fn(&LayerPart<'p>, (u32, usize, u32)) -> u32;
@@ -34,6 +62,13 @@ pub struct LayerPart<'a> {
     /// The part's 1-based number.
     pub part: u32,
     pub points: &'a [[f64; 3]],
+    /// The tets: first those in the layers (where a face's columns keep
+    /// different layers), each one's layer and wall face in `tet_layer`
+    /// and `tet_face`, then the core's joined to the layers (Milestone 23),
+    /// if any.
+    pub tets: &'a [[u32; 4]],
+    pub tet_layer: &'a [u32],
+    pub tet_face: &'a [u32],
     /// The prisms in Exodus order (the bottom facing the top), each one's
     /// layer (1 at the wall) and wall face.
     pub wedges: &'a [[u32; 6]],
@@ -50,17 +85,19 @@ pub struct LayerPart<'a> {
 }
 
 /// Render boundary-layer cells as .vtu text: each part's prisms
-/// (`VTK_WEDGE`, 13) and then its pyramids (`VTK_PYRAMID`, 14), both in
-/// Exodus order, which is VTK's; the parts' points one after another; and
-/// cell arrays `part`, `layer`, `face_layers` (the layers its face keeps),
-/// `face_allowed` (the layers its face's columns allow) and `pyramid` (1
-/// for a pyramid). Deterministic.
+/// (`VTK_WEDGE`, 13), its pyramids (`VTK_PYRAMID`, 14), both in Exodus
+/// order, which is VTK's, and the core's tets joined to them (`VTK_TETRA`);
+/// the parts' points one after another; and cell arrays `part`, `layer`,
+/// `face_layers` (the layers its face keeps), `face_allowed` (the layers
+/// its face's columns allow; all three 0 for a tet of the core) and `kind`
+/// (1 a prism, 2 a pyramid, 3 a tet in the layers, 4 a tet of the core).
+/// Deterministic.
 #[must_use]
 pub fn vtu_layers_text(parts: &[LayerPart<'_>]) -> String {
     let n_points: usize = parts.iter().map(|p| p.points.len()).sum();
     let n_cells: usize = parts
         .iter()
-        .map(|p| p.wedges.len() + p.pyramids.len())
+        .map(|p| p.wedges.len() + p.pyramids.len() + p.tets.len())
         .sum();
     let mut s = String::new();
     let _ = writeln!(s, r#"<?xml version="1.0"?>"#);
@@ -96,7 +133,8 @@ pub fn vtu_layers_text(parts: &[LayerPart<'_>]) -> String {
             .wedges
             .iter()
             .map(|w| w.as_slice())
-            .chain(part.pyramids.iter().map(|y| y.as_slice()));
+            .chain(part.pyramids.iter().map(|y| y.as_slice()))
+            .chain(part.tets.iter().map(|t| t.as_slice()));
         for c in cells {
             for &v in c {
                 let _ = write!(s, " {}", base + u64::from(v));
@@ -119,6 +157,10 @@ pub fn vtu_layers_text(parts: &[LayerPart<'_>]) -> String {
             end += 5;
             let _ = write!(s, " {end}");
         }
+        for _ in part.tets {
+            end += 4;
+            let _ = write!(s, " {end}");
+        }
     }
     let _ = writeln!(s, " </DataArray>");
     let _ = write!(
@@ -132,24 +174,34 @@ pub fn vtu_layers_text(parts: &[LayerPart<'_>]) -> String {
         for _ in part.pyramids {
             let _ = write!(s, " {VTK_PYRAMID}");
         }
+        for _ in part.tets {
+            let _ = write!(s, " {VTK_TETRA}");
+        }
     }
     let _ = writeln!(s, " </DataArray>");
     let _ = writeln!(s, "      </Cells>");
     let _ = writeln!(s, r#"      <CellData Scalars="layer">"#);
     // Each cell's layer and wall face: the wedges', then the pyramids'.
-    let cells = |p: &LayerPart<'_>| -> Vec<(u32, usize, u32)> {
-        let wedges = p
-            .wedge_layer
-            .iter()
-            .zip(p.wedge_face)
-            .map(|(&k, &f)| (k, f as usize, 0));
-        let pyramids = p
-            .pyramid_layer
-            .iter()
-            .zip(p.pyramid_face)
-            .map(|(&k, &f)| (k, f as usize, 1));
-        wedges.chain(pyramids).collect()
-    };
+    let cells =
+        |p: &LayerPart<'_>| -> Vec<(u32, usize, u32)> {
+            let wedges = p
+                .wedge_layer
+                .iter()
+                .zip(p.wedge_face)
+                .map(|(&k, &f)| (k, f as usize, 1));
+            let pyramids = p
+                .pyramid_layer
+                .iter()
+                .zip(p.pyramid_face)
+                .map(|(&k, &f)| (k, f as usize, 2));
+            let tets = p.tets.iter().enumerate().map(|(i, _)| {
+                match (p.tet_layer.get(i), p.tet_face.get(i)) {
+                    (Some(&k), Some(&f)) => (k, f as usize, 3),
+                    _ => (0, usize::MAX, 4),
+                }
+            });
+            wedges.chain(pyramids).chain(tets).collect()
+        };
     let array = |s: &mut String, name: &str, value: &CellValue| {
         let _ = write!(
             s,
@@ -170,7 +222,7 @@ pub fn vtu_layers_text(parts: &[LayerPart<'_>]) -> String {
     array(&mut s, "face_allowed", &|p, (_, f, _)| {
         p.face_allowed.get(f).copied().unwrap_or(0)
     });
-    array(&mut s, "pyramid", &|_, (_, _, y)| y);
+    array(&mut s, "kind", &|_, (_, _, y)| y);
     let _ = writeln!(s, "      </CellData>");
     let _ = writeln!(s, "    </Piece>");
     let _ = writeln!(s, "  </UnstructuredGrid>");
@@ -400,6 +452,9 @@ mod tests {
             wedges: &[[0, 1, 2, 3, 4, 5]],
             wedge_layer: &[1],
             wedge_face: &[0],
+            tets: &[],
+            tet_layer: &[],
+            tet_face: &[],
             pyramids: &[[0, 1, 4, 3, 6]],
             pyramid_layer: &[1],
             pyramid_face: &[0],
@@ -433,7 +488,7 @@ mod tests {
             "{s}"
         );
         assert!(
-            s.contains(r#"Name="pyramid" format="ascii"> 0 1 </DataArray>"#),
+            s.contains(r#"Name="kind" format="ascii"> 1 2 </DataArray>"#),
             "{s}"
         );
     }

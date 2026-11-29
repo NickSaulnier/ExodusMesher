@@ -151,7 +151,7 @@ growth = 1.2
 first_height = 0.001        # model units; or y_plus with reynolds and reference_length
 ```
 
-Each wall vertex gets a column leaning into the volume. Columns are lowered where the layers do not fit (narrow gaps, converging walls, sharp corners), and a face's layers stop below any prism that would invert or cross the surface or other layers, checked by exact predicates. Every reduction and stop is a located record (`BL_LAYERS_REDUCED`, `BL_COLLISION`), and each part's `layers` summary counts them ([report reference](docs/report.md#boundary-layers)). For now the prisms are written to `layers.vtu` for inspection; joining them to the tet mesh, with prisms in every output format, is Milestone 23. Try them on any model with
+Each wall vertex gets a column leaning into the volume. Columns are lowered where the layers do not fit (narrow gaps, converging walls, sharp corners), and a face's layers stop below any prism that would invert or cross the surface or other layers, checked by exact predicates. Every reduction and stop is a located record (`BL_LAYERS_REDUCED`, `BL_COLLISION`), and each part's `layers` summary counts them ([report reference](docs/report.md#boundary-layers)). The layers are joined to the tet core (one conformal mesh of prisms, pyramids and tets), written for now to `layers.vtu` for inspection; writing the joined mesh to every output format is the rest of Milestone 23. Try them on any model with
 
 ```bash
 cargo run --release -p mesher-synthetic --example layers -- model.obj

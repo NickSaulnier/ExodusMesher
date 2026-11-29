@@ -12,16 +12,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mesher_core::diagnose::{Tolerances, check_part_pairs, diagnose, select_parts};
-use mesher_core::layers::{face_controls, part_layer_mesh};
+use mesher_core::join::part_join;
+use mesher_core::layers::face_controls;
+use mesher_core::mesh::VolumeMesh;
 use mesher_core::mesh::{Cell, cell_volume};
 use mesher_core::repair::repair;
 use mesher_core::report::LayersSummary;
-use mesher_core::volume::remeshed_surface;
 use mesher_core::{DefectCode, JobConfig, LayerControl, RecordLog};
 use mesher_geom::intersect::faces_intersect;
 use mesher_geom::polygon::triangulate_polygon;
 use mesher_geom::predicates::orient3d;
-use mesher_geom::vec3::{cross, dot};
+use mesher_geom::vec3::{add, cross, dot};
 use mesher_geom::winding::winding_number_brute;
 use mesher_geom::{Sign, TriangleSoup};
 use mesher_io::parse_obj;
@@ -131,11 +132,12 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
         &mut log,
     )
     .unwrap();
-    // The layers grow from the surface remeshed at the element size, as the
-    // pipeline grows them (Milestone 23).
-    let r = &remeshed_surface(&model, &parts[0], config).unwrap();
+    // The layers grow from the surface remeshed at the element size and
+    // are joined to the tet core, as the pipeline does it (Milestone 23).
     let mut log = RecordLog::new();
-    let m = part_layer_mesh(&model, r, config, &mut log).unwrap();
+    let pj = part_join(&model, &parts[0], config, &mut log).unwrap();
+    let r = &pj.surface;
+    let m = &pj.layers;
     let (s, l, core) = (&m.summary, &m.layers, &m.core);
     let records = log.records();
     let of = |code: DefectCode, cause: &str| {
@@ -451,6 +453,7 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
         .iter()
         .map(|&w| Cell::Wedge(w))
         .chain(core.pyramids.iter().map(|&y| Cell::Pyramid(y)))
+        .chain(core.tets.iter().map(|&t| Cell::Tet(t)))
         .map(|c| {
             assert_eq!(c.is_valid(q), Some(true), "{c:?}");
             cell_volume(q, &c).unwrap()
@@ -467,6 +470,52 @@ fn check(scene: &Scene, config: &JobConfig) -> LayersSummary {
         core.triangles.len(),
         core.pyramids.len(),
         core.lowered.len()
+    );
+
+    // The join: one valid, conformal mesh of the part's solid. Every cell
+    // valid (exact), every face on at most two cells, the cells' volume the
+    // surface's, and the boundary the surface (its area: a face matched on
+    // one side only would be boundary twice over).
+    let joined = pj.joined.as_ref().expect("the layers join the core");
+    assert!(s.joined && s.core_tets > 0, "{s:?}");
+    let mesh = VolumeMesh {
+        points: joined.points.clone(),
+        blocks: vec![joined.block("part")],
+        side_sets: Vec::new(),
+    };
+    assert!(mesh.validate(5).is_empty(), "{:?}", mesh.validate(5));
+    let faces = mesh.faces().expect("every face on at most two cells");
+    let area = |p: &[[f64; 3]], f: &[u32]| {
+        let mut a = [0.0; 3];
+        for i in 0..f.len() {
+            let (x, y) = (p[f[i] as usize], p[f[(i + 1) % f.len()] as usize]);
+            a = add(a, cross(x, y));
+        }
+        0.5 * dot(a, a).sqrt()
+    };
+    let boundary: f64 = (faces.internal()..faces.faces.len())
+        .map(|k| area(&mesh.points, faces.faces.get(k)))
+        .sum();
+    let surface: f64 = r.faces.iter().map(|f| area(&r.points, f)).sum();
+    assert!(
+        (boundary - surface).abs() < 1e-9 * surface,
+        "boundary {boundary} against the surface's {surface}"
+    );
+    let cells: f64 = mesh
+        .elements()
+        .map(|c| cell_volume(&mesh.points, &c).unwrap())
+        .sum();
+    assert!(
+        (cells - whole).abs() < 1e-9 * whole,
+        "the joined cells hold {cells}, the surface {whole}"
+    );
+    eprintln!(
+        "joined: {} prisms, {} pyramids, {} tets in the layers, {} in the core; {} Steiner points carried down",
+        joined.wedges.len(),
+        joined.pyramids.len(),
+        joined.layer_tets,
+        joined.tets.len() - joined.layer_tets,
+        joined.steiner_points
     );
     s.clone()
 }

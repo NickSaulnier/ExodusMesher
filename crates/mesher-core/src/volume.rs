@@ -107,7 +107,7 @@ pub struct MeshOutcome {
 /// and thickness, the feature angle (when set) for its curvature term too,
 /// and its patches' size controls; `None` under `uniform_size` with no patch
 /// sizes (the size is `h` everywhere).
-fn size_field(
+pub(crate) fn size_field(
     model: &SurfaceModel,
     r: &RepairedPart,
     h: f64,

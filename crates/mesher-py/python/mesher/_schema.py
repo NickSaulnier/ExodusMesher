@@ -213,6 +213,8 @@ class DefectCode(str, Enum):
     BL_LAYERS_REDUCED = "BL_LAYERS_REDUCED"
     #: A boundary layer would collide or invert, so its face stops below it
     BL_COLLISION = "BL_COLLISION"
+    #: Boundary layers could not be joined to the tet core where they were built
+    BL_JOIN_FAILED = "BL_JOIN_FAILED"
     #: Constrained Delaunay could not recover a facet
     MESH_RECOVERY_FAILED = "MESH_RECOVERY_FAILED"
     #: Steiner-point or element budget hit
@@ -732,21 +734,44 @@ class LayersSummary:
     it grows from, degrees.
     """
 
+    coned_cells: int = 0
+
     core_faces: int = 0
-    """Triangles of the core's surface: the walls' tops, the faces beside
-    them lifted to the layers, the pyramids' sides, and the rest of the
-    part's surface.
+    """Triangles of the core's surface: the part's surface with every
+    column vertex moved up its column.
     """
+
+    core_tets: int = 0
+    """The core's tets, joined to the layers."""
+
+    joined: bool = False
+    """Whether the layers were joined to the tet core: false when the join
+    failed (`BL_JOIN_FAILED`) and the part keeps no layers.
+    """
+
+    layer_tets: int = 0
 
     lowered_faces: int = 0
     """Faces given fewer layers than they were built with so that the
-    core's surface closes (Milestone 23): `BL_LAYERS_REDUCED` records
-    (`steps`, `pyramid`, `lifted_face`, `core_surface`).
+    core's surface is clean (Milestone 23): `BL_LAYERS_REDUCED` records
+    (`lifted_face`, `invalid_cell`, `core_surface`).
     """
 
     pyramids: int = 0
-    """Pyramids closing the steps where faces beside each other keep
-    different layers.
+    """Pyramids and tets in the layers, where a face's columns keep
+    different layers (above its lowest corner).
+    """
+
+    ramped_faces: int = 0
+    """Faces some of whose corners keep fewer layers than they do (a
+    column keeps the fewest of the faces around it), so the layers ramp
+    down across them: a `BL_LAYERS_REDUCED` record (`ramp`).
+    """
+
+    steiner_points: int = 0
+    """Steiner points the core's mesh put on its surface over the layers
+    (to recover it), and the layer cells split into cones from their
+    centres to take them, so that the join stays face to face.
     """
 
     @classmethod
@@ -765,9 +790,15 @@ class LayersSummary:
             stopped_faces=v["stopped_faces"],
             vertices=v["vertices"],
             worst_lean_degrees=float(v["worst_lean_degrees"]),
+            coned_cells=v.get("coned_cells", 0),
             core_faces=v.get("core_faces", 0),
+            core_tets=v.get("core_tets", 0),
+            joined=v.get("joined", False),
+            layer_tets=v.get("layer_tets", 0),
             lowered_faces=v.get("lowered_faces", 0),
             pyramids=v.get("pyramids", 0),
+            ramped_faces=v.get("ramped_faces", 0),
+            steiner_points=v.get("steiner_points", 0),
         )
 
 

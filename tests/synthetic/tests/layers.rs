@@ -113,11 +113,15 @@ fn only_named_faces_get_layers() {
     // Every face of `b` has layers: no border; its corners lean 54.74
     // degrees from each of their three faces (stage 2).
     assert_eq!((b.border_columns, b.corner_columns), (0, 0));
-    // Stage 4: 10 faces of 3 layers and the lid's 2 of 5, all built.
+    // Stage 4: 10 faces of 3 layers and the lid's 2 of 5, all built; but
+    // every corner of the lid is a side's too, whose 3 layers its column
+    // keeps (Milestone 23), so the lid's prisms stop at 3, its two faces
+    // ramped.
     assert_eq!(
         (b.prisms, b.full_faces, b.fewer_layer_faces, b.stopped_faces),
-        (40, 12, 0, 0)
+        (36, 12, 0, 0)
     );
+    assert_eq!(b.ramped_faces, 2);
     assert!(
         (b.worst_lean_degrees - 54.7356).abs() < 1e-3,
         "{}",
@@ -321,14 +325,20 @@ fn a_border_with_fewer_layers_is_recorded() {
         (b.fewer_layer_faces, b.full_faces, b.stopped_faces),
         (8, 4, 0)
     );
-    // The lid's two faces get their 2, the floor's two their 4, the sides 2.
-    assert_eq!(b.prisms, 2 * 2 + 2 * 4 + 8 * 2);
+    // The lid's two faces get their 2, the sides 2; the floor is built with
+    // its 4, but its corners are the sides' too, whose columns keep 2
+    // (Milestone 23), so it keeps 2, its two faces ramped.
+    assert_eq!(b.prisms, 2 * 2 + 2 * 2 + 8 * 2);
+    assert_eq!(b.ramped_faces, 2);
     let fewer: Vec<&Record> = log
         .records()
         .iter()
         .filter(|r| r.code == DefectCode::BlLayersReduced)
         .collect();
-    assert_eq!(fewer.len(), 1, "{fewer:?}");
+    // One for the sides, one for the floor's ramp.
+    assert_eq!(fewer.len(), 2, "{fewer:?}");
+    assert_eq!(fewer[1].measured["cause"], "ramp");
+    assert_eq!(fewer[1].measured["faces"], 2);
     let r = fewer[0];
     assert_eq!(r.measured["cause"], "fewer_layers");
     assert_eq!(r.measured["faces"], 8);

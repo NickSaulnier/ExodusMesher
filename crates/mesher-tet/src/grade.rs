@@ -42,6 +42,9 @@ pub struct GradeParams {
     /// `min_budget`).
     pub budget: f64,
     pub min_budget: usize,
+    /// Whether boundary edges may be split (false keeps the boundary's
+    /// triangles as they are, as boundary layers need of the core's).
+    pub split_boundary: bool,
 }
 
 impl Default for GradeParams {
@@ -50,6 +53,7 @@ impl Default for GradeParams {
             limit: 4.0,
             budget: 0.5,
             min_budget: 10_000,
+            split_boundary: true,
         }
     }
 }
@@ -358,6 +362,10 @@ pub fn grade(
                 .unwrap_or([0, 1]);
             let (a, b) = (tet[i], tet[j]);
             let boundary = mesh.is_boundary_edge(a, b);
+            if boundary && !params.split_boundary {
+                stats.skipped += 1;
+                continue;
+            }
             match mesh.split(a, b) {
                 Some(ids) => {
                     stats.splits += 1;

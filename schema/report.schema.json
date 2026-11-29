@@ -328,6 +328,11 @@
           "const": "BL_COLLISION"
         },
         {
+          "description": "Boundary layers could not be joined to the tet core where they were built",
+          "type": "string",
+          "const": "BL_JOIN_FAILED"
+        },
+        {
           "description": "Constrained Delaunay could not recover a facet",
           "type": "string",
           "const": "MESH_RECOVERY_FAILED"
@@ -986,6 +991,12 @@
           "format": "uint64",
           "minimum": 0
         },
+        "coned_cells": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
         "controls": {
           "description": "Each control that covers some of the part's faces, in the order\nlisted.",
           "type": "array",
@@ -994,7 +1005,14 @@
           }
         },
         "core_faces": {
-          "description": "Triangles of the core's surface: the walls' tops, the faces beside\nthem lifted to the layers, the pyramids' sides, and the rest of the\npart's surface.",
+          "description": "Triangles of the core's surface: the part's surface with every\ncolumn vertex moved up its column.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "core_tets": {
+          "description": "The core's tets, joined to the layers.",
           "type": "integer",
           "format": "uint64",
           "default": 0,
@@ -1030,8 +1048,19 @@
           "format": "uint64",
           "minimum": 0
         },
+        "joined": {
+          "description": "Whether the layers were joined to the tet core: false when the join\nfailed (`BL_JOIN_FAILED`) and the part keeps no layers.",
+          "type": "boolean",
+          "default": false
+        },
+        "layer_tets": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
         "lowered_faces": {
-          "description": "Faces given fewer layers than they were built with so that the\ncore's surface closes (Milestone 23): `BL_LAYERS_REDUCED` records\n(`steps`, `pyramid`, `lifted_face`, `core_surface`).",
+          "description": "Faces given fewer layers than they were built with so that the\ncore's surface is clean (Milestone 23): `BL_LAYERS_REDUCED` records\n(`lifted_face`, `invalid_cell`, `core_surface`).",
           "type": "integer",
           "format": "uint64",
           "default": 0,
@@ -1044,7 +1073,14 @@
           "minimum": 0
         },
         "pyramids": {
-          "description": "Pyramids closing the steps where faces beside each other keep\ndifferent layers.",
+          "description": "Pyramids and tets in the layers, where a face's columns keep\ndifferent layers (above its lowest corner).",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "ramped_faces": {
+          "description": "Faces some of whose corners keep fewer layers than they do (a\ncolumn keeps the fewest of the faces around it), so the layers ramp\ndown across them: a `BL_LAYERS_REDUCED` record (`ramp`).",
           "type": "integer",
           "format": "uint64",
           "default": 0,
@@ -1060,6 +1096,13 @@
           "description": "The smallest share of its asked height a column is given (1 when\nnone is reduced; 0 at a corner).",
           "type": "number",
           "format": "double"
+        },
+        "steiner_points": {
+          "description": "Steiner points the core's mesh put on its surface over the layers\n(to recover it), and the layer cells split into cones from their\ncentres to take them, so that the join stays face to face.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
         },
         "stopped_faces": {
           "description": "Faces stopped below what their columns allow, a prism of theirs\ninvalid or crossing the surface or other layers: `BL_COLLISION`\nrecords.",
